@@ -1,0 +1,36 @@
+amends "schema.pkl"
+
+interfaces {
+  ["wan0"] {
+    device = "eth0"
+    addresses = new { "203.0.113.2/30" }
+    zone = "wan"
+  }
+  ["lan0"] {
+    device = "eth1"
+    addresses = new { "10.10.0.1/24" }
+    zone = "lan"
+  }
+}
+
+routing {
+  asn = 65001
+  routerId = "10.10.0.1"
+  neighbors = new {
+    new { peerIp = "203.0.113.1"; remoteAsn = 64512; description = "Upstream-Transit" }
+  }
+}
+
+xdpBlocklist = new {
+  "198.51.100.0/24"
+  "192.0.2.0/24"
+}
+
+firewallRules = new {
+  // Traffic TO the router itself is the `input` chain, not `forward`.
+  new { name = "allow-mgmt-ssh"; chain = "input"; action = "accept"; srcCidr = "10.10.0.0/24"; dstPort = 22; protocol = "tcp" }
+}
+
+snatRules = new {
+  new { outboundInterface = "wan0"; srcCidr = "10.10.0.0/24" }
+}

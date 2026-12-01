@@ -1,0 +1,79 @@
+module gardenwall.schema
+
+typealias Port = UInt16(this > 0)
+typealias IpV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"#)))
+typealias CidrV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/([0-9]|[12]\d|3[0-2])"#)))
+typealias Name = String(matches(Regex(#"[A-Za-z0-9_-]{1,32}"#)))
+
+class Interface {
+  device: String
+  vrf: String?
+  addresses: Listing<CidrV4>
+  zone: "wan" | "lan" | "mgmt"
+  /// XDP forwarding bypasses conntrack/NAT/nftables. Only enable on
+  /// interfaces whose traffic needs none of those.
+  fastPath: Boolean = false
+}
+
+class BgpPrefixEntry {
+  seq: UInt32
+  action: "permit" | "deny"
+  prefix: CidrV4
+  le: UInt8?
+  ge: UInt8?
+}
+
+class BgpPrefixList {
+  name: Name
+  entries: Listing<BgpPrefixEntry> = new {}
+}
+
+class BgpRouteMapRule {
+  seq: UInt32
+  action: "permit" | "deny"
+  matchPrefixList: Name?
+  setLocalPref: UInt32?
+}
+
+class BgpRouteMap {
+  name: Name
+  rules: Listing<BgpRouteMapRule> = new {}
+}
+
+class BgpNeighbor {
+  peerIp: IpV4
+  remoteAsn: UInt32
+  description: Name = "unnamed"
+  importPolicy: Name?
+  exportPolicy: Name?
+}
+
+class RoutingConfig {
+  asn: UInt32
+  routerId: IpV4
+  neighbors: Listing<BgpNeighbor> = new {}
+  prefixLists: Listing<BgpPrefixList> = new {}
+  routeMaps: Listing<BgpRouteMap> = new {}
+}
+
+class FirewallRule {
+  name: Name
+  chain: "input" | "forward" = "forward"
+  action: "accept" | "drop"
+  srcCidr: CidrV4
+  dstPort: Port?
+  protocol: "tcp" | "udp" | "icmp" | "any" = "any"
+}
+
+class NatRule {
+  outboundInterface: String   // key in `interfaces`, validated in Rust
+  srcCidr: CidrV4
+}
+
+interfaces: Mapping<String, Interface>
+routing: RoutingConfig
+xdpBlocklist: Listing<CidrV4> = new {}
+firewallRules: Listing<FirewallRule> = new {}
+snatRules: Listing<NatRule> = new {}
+defaultInputPolicy: "accept" | "drop" = "accept"
+defaultForwardPolicy: "accept" | "drop" = "accept"

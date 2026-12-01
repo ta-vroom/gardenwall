@@ -1,0 +1,6 @@
+/target
+routerd-ebpf/target
+ui/dist
+.pklr-cache
+*.swp
+.DS_Store
