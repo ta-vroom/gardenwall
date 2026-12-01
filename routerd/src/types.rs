@@ -35,17 +35,12 @@ pub enum Chain {
     Forward,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultPolicy {
+    #[default]
     Accept,
     Drop,
-}
-
-impl Default for DefaultPolicy {
-    fn default() -> Self {
-        Self::Accept
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

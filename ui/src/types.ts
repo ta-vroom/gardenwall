@@ -1,0 +1,327 @@
+export type Zone = 'wan' | 'lan' | 'mgmt';
+export type Action = 'accept' | 'drop';
+export type Proto = 'tcp' | 'udp' | 'icmp' | 'any';
+export type Chain = 'input' | 'forward';
+export type DefaultPolicy = 'accept' | 'drop';
+export type BgpPolicyAction = 'permit' | 'deny';
+export type DataplaneMode = 'mock' | 'real';
+
+export interface InterfaceCfg {
+  device: string;
+  vrf: string | null;
+  addresses: string[];
+  zone: Zone;
+  fastPath: boolean;
+}
+
+export interface BgpPrefixEntryCfg {
+  seq: number;
+  action: BgpPolicyAction;
+  prefix: string;
+  le: number | null;
+  ge: number | null;
+}
+
+export interface BgpPrefixListCfg {
+  name: string;
+  entries: BgpPrefixEntryCfg[];
+}
+
+export interface BgpRouteMapRuleCfg {
+  seq: number;
+  action: BgpPolicyAction;
+  matchPrefixList: string | null;
+  setLocalPref: number | null;
+}
+
+export interface BgpRouteMapCfg {
+  name: string;
+  rules: BgpRouteMapRuleCfg[];
+}
+
+export interface BgpNeighborCfg {
+  peerIp: string;
+  remoteAsn: number;
+  description: string;
+  importPolicy?: string | null;
+  exportPolicy?: string | null;
+}
+
+export interface RoutingCfg {
+  asn: number;
+  routerId: string;
+  neighbors: BgpNeighborCfg[];
+  prefixLists?: BgpPrefixListCfg[];
+  routeMaps?: BgpRouteMapCfg[];
+}
+
+export interface FirewallRuleCfg {
+  name: string;
+  chain: Chain;
+  action: Action;
+  srcCidr: string;
+  dstPort: number | null;
+  protocol: Proto;
+}
+
+export interface NatRuleCfg {
+  outboundInterface: string;
+  srcCidr: string;
+}
+
+export interface RouterConfig {
+  interfaces: Record<string, InterfaceCfg>;
+  routing: RoutingCfg;
+  xdpBlocklist: string[];
+  firewallRules: FirewallRuleCfg[];
+  snatRules: NatRuleCfg[];
+  defaultInputPolicy?: DefaultPolicy;
+  defaultForwardPolicy?: DefaultPolicy;
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  mode: DataplaneMode | string;
+  auth_required: boolean;
+}
+
+export interface PendingConfirmInfo {
+  revision: number;
+  deadline_unix_ms: number;
+  remaining_secs: number;
+}
+
+export interface StatusResponse {
+  mode: DataplaneMode | string;
+  auth_required: boolean;
+  revision: number;
+  running: RouterConfig;
+  candidate: RouterConfig | null;
+  has_candidate: boolean;
+  pending_confirm: PendingConfirmInfo | null;
+  history_len: number;
+}
+
+export interface RunningResponse {
+  revision: number;
+  config: RouterConfig;
+  pkl_source: string;
+}
+
+export interface CandidateResponse {
+  config: RouterConfig | null;
+  pkl_source: string | null;
+}
+
+export interface ConfigDiffSection {
+  added?: unknown[];
+  removed?: unknown[];
+  modified?: unknown[];
+  changed?: unknown[];
+  [key: string]: unknown;
+}
+
+export interface ConfigDiff {
+  has_changes?: boolean;
+  summary?: string | string[] | Record<string, unknown>;
+  interfaces?: ConfigDiffSection | unknown;
+  routing?: ConfigDiffSection | unknown;
+  xdp_blocklist?: ConfigDiffSection | unknown;
+  xdpBlocklist?: ConfigDiffSection | unknown;
+  firewall_rules?: ConfigDiffSection | unknown;
+  firewallRules?: ConfigDiffSection | unknown;
+  snat_rules?: ConfigDiffSection | unknown;
+  snatRules?: ConfigDiffSection | unknown;
+  [key: string]: unknown;
+}
+
+export interface StageCandidateRequest {
+  pkl_path?: string;
+  pkl_source?: string;
+}
+
+export interface StageCandidateResponse {
+  config: RouterConfig;
+  diff: ConfigDiff;
+}
+
+export interface DiscardCandidateResponse {
+  discarded: boolean;
+}
+
+export interface RenderedArtifacts {
+  frr_conf: string;
+  nftables_script: string;
+}
+
+export interface DiffResponse {
+  has_candidate: boolean;
+  diff: ConfigDiff | null;
+  running_artifacts: RenderedArtifacts;
+  candidate_artifacts: RenderedArtifacts | null;
+}
+
+export interface ApplyReport {
+  mode: DataplaneMode | string;
+  interfaces_synced: number;
+  blocklist_entries: number;
+  fastpath_ifaces: number;
+  firewall_rules: number;
+  snat_rules: number;
+  bgp_neighbors: number;
+  warnings: string[];
+}
+
+export interface CommitRequest {
+  confirm_timeout_secs?: number;
+  message?: string;
+}
+
+export interface CommitResponse {
+  revision: number;
+  pending_confirm: PendingConfirmInfo | null;
+  apply_report: ApplyReport;
+}
+
+export interface ConfirmResponse {
+  confirmed: boolean;
+  revision: number;
+}
+
+export interface RollbackRequest {
+  revision?: number;
+}
+
+export interface RollbackResponse {
+  rolled_back_to: number;
+  running: RouterConfig;
+}
+
+export interface RevisionSummary {
+  interfaces: number;
+  neighbors: number;
+  blocklist: number;
+  firewall_rules: number;
+  snat_rules: number;
+}
+
+export interface HistoryRevision {
+  revision: number;
+  timestamp_unix_ms: number;
+  message: string;
+  confirmed: boolean;
+  summary: RevisionSummary;
+}
+
+export interface HistoryResponse {
+  current_revision: number;
+  revisions: HistoryRevision[];
+}
+
+export interface XdpStatsSnapshot {
+  rx_packets: number;
+  xdp_drop_blocklist: number;
+  xdp_redirect_fastpath: number;
+  xdp_pass_stack: number;
+  xdp_pass_vlan: number;
+  xdp_pass_ipv6: number;
+}
+
+export interface BlocklistEntryStat {
+  cidr: string;
+  prefix_len: number;
+  verdict: string;
+  hit_count: number;
+}
+
+export interface FastpathIfaceStatus {
+  name: string;
+  device: string;
+  ifindex: number;
+  enabled: boolean;
+}
+
+export interface DataplaneTelemetry {
+  mode: DataplaneMode | string;
+  xdp_stats: XdpStatsSnapshot;
+  blocklist_entries: BlocklistEntryStat[];
+  fastpath_interfaces: FastpathIfaceStatus[];
+  artifacts: RenderedArtifacts;
+}
+
+export interface PacketSimRequest {
+  src_ip: string;
+  dst_ip: string;
+  ingress_interface: string;
+  ttl: number;
+  vlan_id?: number | null;
+}
+
+export interface PacketSimResult {
+  action: string;
+  reason: string;
+  matched_cidr: string | null;
+  new_ttl: number | null;
+  hit_count: number | null;
+}
+
+export type WsEventType =
+  | 'candidate_staged'
+  | 'candidate_discarded'
+  | 'committed'
+  | 'confirmed'
+  | 'rolled_back'
+  | 'telemetry_updated';
+
+export interface WsEvent {
+  type: WsEventType | string;
+  [key: string]: unknown;
+}
+
+export type NavTab =
+  | 'overview'
+  | 'interfaces'
+  | 'blocklist'
+  | 'routing'
+  | 'firewall'
+  | 'studio'
+  | 'history';
+
+export interface ToastItem {
+  id: number;
+  level: 'info' | 'success' | 'warning' | 'error';
+  title: string;
+  detail?: string;
+  createdAt: number;
+}
+
+export interface AppState {
+  theme: 'dark' | 'light';
+  activeTab: NavTab;
+  loading: boolean;
+  wsConnected: boolean;
+  health: HealthResponse | null;
+  status: StatusResponse | null;
+  running: RunningResponse | null;
+  candidate: CandidateResponse | null;
+  diff: DiffResponse | null;
+  history: HistoryResponse | null;
+  telemetry: DataplaneTelemetry | null;
+  lastSimResult: PacketSimResult | null;
+  lastSimRequest: PacketSimRequest | null;
+  simLoading: boolean;
+  simError: string | null;
+  editorSource: string;
+  editorDirty: boolean;
+  studioError: string | null;
+  studioBusy: boolean;
+  commitMessage: string;
+  confirmTimeoutSecs: number | null;
+  pendingRemainingSecs: number | null;
+  authModalOpen: boolean;
+  authError: string | null;
+  hasToken: boolean;
+  toasts: ToastItem[];
+  lastError: string | null;
+}

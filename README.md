@@ -1,0 +1,82 @@
+# Gardenwall
+
+Gardenwall is a Linux router and firewall control plane built in Rust, eBPF/XDP (`aya`), Apple Pkl (`pklr`), `rtnetlink`, `nftables`, and FRRouting (`frr`), paired with a zero-dependency TypeScript web console.
+
+## Architecture & Workspace Layout
+
+```text
+gardenwall/
+├── Cargo.toml                  # Cargo workspace (routerd-ebpf excluded from default builds)
+├── config/
+│   ├── schema.pkl              # Typed Pkl schema & validation constraints
+│   └── router.pkl              # Site configuration (amends schema.pkl)
+├── routerd-common/             # #![no_std] shared eBPF map types & incremental checksum helpers
+│   └── src/lib.rs
+├── routerd-ebpf/               # Kernel XDP fast-path program (aya-ebpf, bpfel-unknown-none)
+│   └── src/main.rs
+├── routerd/                    # Control-plane daemon, Axum REST/WS API, CLI, & dataplane reconcilers
+│   ├── build.rs                # Optional aya-build integration behind --features embed-ebpf
+│   └── src/
+│       ├── types.rs            # Shared config/telemetry types & DataplaneBackend trait
+│       ├── config.rs           # pklr evaluation, path containment, Rust validation, diffing
+│       ├── commit.rs           # Candidate/Running store, history, commit-confirm rollback
+│       ├── dataplane.rs        # RealDataplane & stateful MockDataplane
+│       ├── ebpf.rs             # Aya XDP attach/link-pinning & LPM blocklist diff-sync
+│       ├── netlink.rs          # rtnetlink VRF, link, and IPv4 address reconciliation
+│       ├── nftables.rs         # Atomic nftables NAT/filter script generator & applier
+│       ├── frr.rs              # FRR BGP / prefix-list / route-map generator & reload
+│       ├── api.rs              # Axum REST/WebSocket API, Bearer auth, static UI serving
+│       ├── cli.rs              # serve, validate, and ctl commands
+│       └── main.rs             # CLI entrypoint wiring
+└── ui/                         # Zero-npm TypeScript SPA compiled via Node v26 stripTypeScriptTypes
+    ├── build.mjs               # Compiles ui/src/**/*.ts -> ui/dist/
+    ├── index.html
+    ├── styles.css
+    ├── src/
+    └── test/ui.test.mjs
+```
+
+## Quick Start (Mock Dataplane Mode)
+
+Run the full control plane, Pkl evaluator, commit-confirm state machine, packet simulator, and Web UI without root privileges or kernel eBPF:
+
+```bash
+# 1. Build the Web UI (requires Node >= 22.6 / v26 with stripTypeScriptTypes)
+node ui/build.mjs
+
+# 2. Validate config & inspect rendered FRR / nftables outputs
+cargo run --offline -p routerd -- validate config/router.pkl --format json
+cargo run --offline -p routerd -- validate config/router.pkl --format frr
+cargo run --offline -p routerd -- validate config/router.pkl --format nft
+
+# 3. Start routerd in mock mode (generates an ephemeral Bearer token unless --auth-token or --no-auth is set)
+cargo run --offline -p routerd -- serve --mock --no-auth --bind 127.0.0.1:8080
+```
+
+Then open `http://127.0.0.1:8080` in a browser, or drive the daemon via `routerd ctl`:
+
+```bash
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 status
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 stage config/router.pkl
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 diff
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 commit --confirm-timeout 60 --message "enable fastpath"
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 confirm
+cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 history
+```
+
+## Testing & Linting
+
+```bash
+cargo test --offline --workspace
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo check --manifest-path routerd-ebpf/Cargo.toml --offline
+node ui/build.mjs && node --test ui/test/ui.test.mjs
+```
+
+## Production Deployment Notes
+
+- **Build kernel XDP bytecode:** `routerd-ebpf` is excluded from default workspace builds because it requires `bpf-linker` and nightly `rust-src`. On a host with both installed, build the eBPF object or enable `--features embed-ebpf`.
+- **Pin both maps and XDP links:** `EbpfController` pins maps and XDP `FdLink` handles under `--bpf-pin-path` (default `/sys/fs/bpf/gardenwall`) so restarts do not drop XDP attachments.
+- **Pkl evaluation security:** `pklr` is compiled with `default-features = false, features = ["native-io"]` (no `http` feature) so policies cannot fetch remote modules. Keep `--config-dir` (default `/etc/gardenwall` in production) root-owned; `RouterConfig` canonicalizes paths and rejects traversal outside `--config-dir`.
+- **API authentication & binding:** Mutating routes (`POST/DELETE /api/v1/candidate`, `POST /api/v1/commit`, `POST /api/v1/confirm`, `POST /api/v1/rollback`) require `Authorization: Bearer <token>` whenever `--no-auth` is not set. Prefer `--unix-socket /run/gardenwall/routerd.sock` or binding `--bind` to a dedicated `mgmt`-zone address.
+- **IPv4 forwarding & BGP policies:** Ensure `net.ipv4.ip_forward=1` is enabled on the router host, and configure `prefixLists` / `routeMaps` on eBGP neighbors before peering with transit upstreams.
