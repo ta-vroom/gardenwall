@@ -1,11 +1,12 @@
 use crate::types::{
-    parse_cidr, BgpNeighborCfg, DefaultPolicy, FirewallRuleCfg, InterfaceCfg, NatRuleCfg, Proto,
-    RouterConfig,
+    parse_cidr, Action, BgpNeighborCfg, BgpPolicyAction, Chain, DefaultPolicy, FirewallRuleCfg,
+    InterfaceCfg, NatRuleCfg, Proto, RouterConfig, Zone,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     fs::OpenOptions,
     io::Write,
     net::Ipv4Addr,
@@ -390,6 +391,192 @@ impl RouterConfig {
         }
 
         Ok(())
+    }
+
+    /// Serialize this configuration into deterministic Pkl source amending `"schema.pkl"`.
+    pub fn to_pkl(&self) -> String {
+        fn pkl_str(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '\\' => out.push_str("\\\\"),
+                    '"' => out.push_str("\\\""),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    _ => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+
+        let mut out = String::from("amends \"schema.pkl\"\n\n");
+
+        out.push_str("interfaces {\n");
+        for (name, iface) in &self.interfaces {
+            let zone = match iface.zone {
+                Zone::Wan => "wan",
+                Zone::Lan => "lan",
+                Zone::Mgmt => "mgmt",
+            };
+            let _ = writeln!(out, "  [{}] {{", pkl_str(name));
+            let _ = writeln!(out, "    device = {}", pkl_str(&iface.device));
+            if let Some(vrf) = &iface.vrf {
+                let _ = writeln!(out, "    vrf = {}", pkl_str(vrf));
+            }
+            let addrs: Vec<String> = iface.addresses.iter().map(|a| pkl_str(a)).collect();
+            let _ = writeln!(out, "    addresses = new {{ {} }}", addrs.join("; "));
+            let _ = writeln!(out, "    zone = {}", pkl_str(zone));
+            if iface.fast_path {
+                out.push_str("    fastPath = true\n");
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n\n");
+
+        out.push_str("routing {\n");
+        let _ = writeln!(out, "  asn = {}", self.routing.asn);
+        let _ = writeln!(out, "  routerId = {}", pkl_str(&self.routing.router_id));
+        if !self.routing.neighbors.is_empty() {
+            out.push_str("  neighbors = new {\n");
+            for n in &self.routing.neighbors {
+                let mut fields = vec![
+                    format!("peerIp = {}", pkl_str(&n.peer_ip)),
+                    format!("remoteAsn = {}", n.remote_asn),
+                    format!("description = {}", pkl_str(&n.description)),
+                ];
+                if let Some(imp) = &n.import_policy {
+                    fields.push(format!("importPolicy = {}", pkl_str(imp)));
+                }
+                if let Some(exp) = &n.export_policy {
+                    fields.push(format!("exportPolicy = {}", pkl_str(exp)));
+                }
+                let _ = writeln!(out, "    new {{ {} }}", fields.join("; "));
+            }
+            out.push_str("  }\n");
+        }
+        if !self.routing.prefix_lists.is_empty() {
+            out.push_str("  prefixLists = new {\n");
+            for pl in &self.routing.prefix_lists {
+                out.push_str("    new {\n");
+                let _ = writeln!(out, "      name = {}", pkl_str(&pl.name));
+                out.push_str("      entries = new {\n");
+                for e in &pl.entries {
+                    let act = match e.action {
+                        BgpPolicyAction::Permit => "permit",
+                        BgpPolicyAction::Deny => "deny",
+                    };
+                    let mut fields = vec![
+                        format!("seq = {}", e.seq),
+                        format!("action = {}", pkl_str(act)),
+                        format!("prefix = {}", pkl_str(&e.prefix)),
+                    ];
+                    if let Some(ge) = e.ge {
+                        fields.push(format!("ge = {ge}"));
+                    }
+                    if let Some(le) = e.le {
+                        fields.push(format!("le = {le}"));
+                    }
+                    let _ = writeln!(out, "        new {{ {} }}", fields.join("; "));
+                }
+                out.push_str("      }\n");
+                out.push_str("    }\n");
+            }
+            out.push_str("  }\n");
+        }
+        if !self.routing.route_maps.is_empty() {
+            out.push_str("  routeMaps = new {\n");
+            for rm in &self.routing.route_maps {
+                out.push_str("    new {\n");
+                let _ = writeln!(out, "      name = {}", pkl_str(&rm.name));
+                out.push_str("      rules = new {\n");
+                for r in &rm.rules {
+                    let act = match r.action {
+                        BgpPolicyAction::Permit => "permit",
+                        BgpPolicyAction::Deny => "deny",
+                    };
+                    let mut fields = vec![
+                        format!("seq = {}", r.seq),
+                        format!("action = {}", pkl_str(act)),
+                    ];
+                    if let Some(pl) = &r.match_prefix_list {
+                        fields.push(format!("matchPrefixList = {}", pkl_str(pl)));
+                    }
+                    if let Some(lp) = r.set_local_pref {
+                        fields.push(format!("setLocalPref = {lp}"));
+                    }
+                    let _ = writeln!(out, "        new {{ {} }}", fields.join("; "));
+                }
+                out.push_str("      }\n");
+                out.push_str("    }\n");
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+
+        if !self.xdp_blocklist.is_empty() {
+            out.push_str("\nxdpBlocklist = new {\n");
+            for cidr in &self.xdp_blocklist {
+                let _ = writeln!(out, "  {}", pkl_str(cidr));
+            }
+            out.push_str("}\n");
+        }
+
+        if !self.firewall_rules.is_empty() {
+            out.push_str("\nfirewallRules = new {\n");
+            for r in &self.firewall_rules {
+                let chain = match r.chain {
+                    Chain::Input => "input",
+                    Chain::Forward => "forward",
+                };
+                let action = match r.action {
+                    Action::Accept => "accept",
+                    Action::Drop => "drop",
+                };
+                let proto = match r.protocol {
+                    Proto::Tcp => "tcp",
+                    Proto::Udp => "udp",
+                    Proto::Icmp => "icmp",
+                    Proto::Any => "any",
+                };
+                let mut fields = vec![
+                    format!("name = {}", pkl_str(&r.name)),
+                    format!("chain = {}", pkl_str(chain)),
+                    format!("action = {}", pkl_str(action)),
+                    format!("srcCidr = {}", pkl_str(&r.src_cidr)),
+                ];
+                if let Some(port) = r.dst_port {
+                    fields.push(format!("dstPort = {port}"));
+                }
+                fields.push(format!("protocol = {}", pkl_str(proto)));
+                let _ = writeln!(out, "  new {{ {} }}", fields.join("; "));
+            }
+            out.push_str("}\n");
+        }
+
+        if !self.snat_rules.is_empty() {
+            out.push_str("\nsnatRules = new {\n");
+            for s in &self.snat_rules {
+                let _ = writeln!(
+                    out,
+                    "  new {{ outboundInterface = {}; srcCidr = {} }}",
+                    pkl_str(&s.outbound_interface),
+                    pkl_str(&s.src_cidr)
+                );
+            }
+            out.push_str("}\n");
+        }
+
+        if self.default_input_policy != DefaultPolicy::Accept {
+            out.push_str("\ndefaultInputPolicy = \"drop\"\n");
+        }
+        if self.default_forward_policy != DefaultPolicy::Accept {
+            out.push_str("\ndefaultForwardPolicy = \"drop\"\n");
+        }
+
+        out
     }
 }
 
@@ -848,5 +1035,58 @@ routing {
         assert_eq!(diff.firewall_rules.modified.len(), 1);
         assert!(diff.default_input_policy.is_some());
         assert!(diff.default_forward_policy.is_none());
+    }
+
+    #[tokio::test]
+    async fn to_pkl_round_trips_through_pklr() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
+
+        let mut cfg = RouterConfig::load_from_pkl_sync(
+            config_dir().join("router.pkl"),
+            config_dir(),
+        )
+        .unwrap()
+        .0;
+
+        cfg.interfaces.insert(
+            "mgmt0".into(),
+            InterfaceCfg {
+                device: "eth2".into(),
+                vrf: Some("vrf-mgmt".into()),
+                addresses: vec!["192.168.50.1/24".into()],
+                zone: Zone::Mgmt,
+                fast_path: true,
+            },
+        );
+        cfg.routing.prefix_lists.push(BgpPrefixListCfg {
+            name: "PL_OUT".into(),
+            entries: vec![BgpPrefixEntryCfg {
+                seq: 10,
+                action: BgpPolicyAction::Permit,
+                prefix: "10.10.0.0/24".into(),
+                le: Some(24),
+                ge: Some(24),
+            }],
+        });
+        cfg.routing.route_maps.push(BgpRouteMapCfg {
+            name: "RM_OUT".into(),
+            rules: vec![BgpRouteMapRuleCfg {
+                seq: 10,
+                action: BgpPolicyAction::Permit,
+                match_prefix_list: Some("PL_OUT".into()),
+                set_local_pref: Some(150),
+            }],
+        });
+        cfg.routing.neighbors[0].export_policy = Some("RM_OUT".into());
+        cfg.default_input_policy = DefaultPolicy::Drop;
+        cfg.default_forward_policy = DefaultPolicy::Drop;
+
+        let pkl = cfg.to_pkl();
+        let parsed = RouterConfig::load_from_pkl_text(&pkl, &dir)
+            .await
+            .expect("to_pkl output should evaluate cleanly through pklr");
+        assert_eq!(parsed, cfg);
     }
 }

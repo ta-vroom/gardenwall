@@ -1,11 +1,14 @@
+import { getWorkingConfig } from '../state.js';
 import type { AppState } from '../types.js';
 import { escapeHtml } from '../utils.js';
 import { renderCopyButton } from './shared.js';
 
 export function renderRouting(state: AppState): string {
-  const cfg = state.running?.config ?? state.status?.running;
+  const cfg = getWorkingConfig(state);
+  const runningRouting = state.running?.config.routing;
   const routing = cfg?.routing;
   const neighbors = routing?.neighbors ?? [];
+  const runningNeighbors = runningRouting?.neighbors ?? [];
   const prefixLists = routing?.prefixLists ?? [];
   const routeMaps = routing?.routeMaps ?? [];
   const frrConf =
@@ -39,7 +42,43 @@ export function renderRouting(state: AppState): string {
 
     <div class="card">
       <div class="card-header">
+        <div>
+          <h2 class="card-title">BGP Speaker Settings</h2>
+          <div class="card-subtitle">Update local ASN or Router ID in the pending change set</div>
+        </div>
+      </div>
+      <div class="card-body">
+        <form id="update-bgp-base-form" class="toolbar-row">
+          <div class="field" style="min-width: 160px;">
+            <label for="bgp-asn-input">Local ASN</label>
+            <input id="bgp-asn-input" name="asn" type="number" min="1" class="input mono" value="${routing ? escapeHtml(routing.asn) : ''}" required />
+          </div>
+          <div class="field" style="min-width: 200px;">
+            <label for="bgp-router-id-input">Router ID</label>
+            <input id="bgp-router-id-input" name="routerId" class="input mono" value="${routing ? escapeHtml(routing.routerId) : ''}" required />
+          </div>
+          <div class="field" style="align-self: flex-end;">
+            <button type="submit" class="btn btn-primary btn-sm" ${state.studioBusy ? 'disabled' : ''}>
+              Stage BGP Settings
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
         <h2 class="card-title">BGP Neighbors</h2>
+      </div>
+      <div class="card-body" style="border-bottom: 1px solid var(--border-subtle);">
+        <form id="add-bgp-neighbor-form" class="toolbar-row">
+          <input name="peerIp" class="input mono" style="max-width: 180px;" placeholder="203.0.113.5" required />
+          <input name="remoteAsn" type="number" min="1" class="input mono" style="max-width: 150px;" placeholder="64513" required />
+          <input name="description" class="input" style="max-width: 220px;" placeholder="Backup-Transit" required />
+          <button type="submit" class="btn btn-primary btn-sm" ${state.studioBusy ? 'disabled' : ''}>
+            Add Neighbor
+          </button>
+        </form>
       </div>
       <div class="table-wrap">
         <table>
@@ -50,24 +89,44 @@ export function renderRouting(state: AppState): string {
               <th>Description</th>
               <th>Import Policy</th>
               <th>Export Policy</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
             ${
               neighbors.length === 0
-                ? '<tr><td colspan="5" class="card-subtitle">No BGP neighbors configured</td></tr>'
+                ? '<tr><td colspan="6" class="card-subtitle">No BGP neighbors configured</td></tr>'
                 : neighbors
-                    .map(
-                      (n) => `
+                    .map((n, idx) => {
+                      const isStaged = !runningNeighbors.some(
+                        (rn) =>
+                          rn.peerIp === n.peerIp &&
+                          rn.remoteAsn === n.remoteAsn &&
+                          rn.description === n.description,
+                      );
+                      return `
                       <tr>
-                        <td class="mono"><strong>${escapeHtml(n.peerIp)}</strong></td>
+                        <td class="mono">
+                          <strong>${escapeHtml(n.peerIp)}</strong>
+                          ${isStaged ? '<span class="badge badge-wan">STAGED</span>' : ''}
+                        </td>
                         <td class="mono">AS ${escapeHtml(n.remoteAsn)}</td>
                         <td>${escapeHtml(n.description)}</td>
                         <td class="mono">${n.importPolicy ? `<span class="badge badge-mgmt">${escapeHtml(n.importPolicy)}</span>` : '—'}</td>
                         <td class="mono">${n.exportPolicy ? `<span class="badge badge-mgmt">${escapeHtml(n.exportPolicy)}</span>` : '—'}</td>
+                        <td>
+                          <button
+                            type="button"
+                            class="btn btn-danger btn-sm"
+                            data-remove-neighbor="${escapeHtml(idx)}"
+                            ${state.studioBusy ? 'disabled' : ''}
+                          >
+                            Remove
+                          </button>
+                        </td>
                       </tr>
-                    `,
-                    )
+                    `;
+                    })
                     .join('')
             }
           </tbody>
@@ -163,17 +222,23 @@ export function renderRouting(state: AppState): string {
         : ''
     }
 
-    <div class="card">
-      <div class="card-header">
-        <div>
-          <h3 class="card-title">Rendered <span class="mono">frr.conf</span></h3>
-          <div class="card-subtitle">Integrated vtysh configuration pushed to FRR</div>
+    ${
+      state.advancedMode
+        ? `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Rendered <span class="mono">frr.conf</span></h3>
+              <div class="card-subtitle">Integrated vtysh configuration pushed to FRR</div>
+            </div>
+            ${renderCopyButton('frr-conf-code', 'Copy frr.conf')}
+          </div>
+          <div class="card-body">
+            <pre id="frr-conf-code" class="code-block">${escapeHtml(frrConf)}</pre>
+          </div>
         </div>
-        ${renderCopyButton('frr-conf-code', 'Copy frr.conf')}
-      </div>
-      <div class="card-body">
-        <pre id="frr-conf-code" class="code-block">${escapeHtml(frrConf)}</pre>
-      </div>
-    </div>
+      `
+        : ''
+    }
   `;
 }

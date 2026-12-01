@@ -167,15 +167,25 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       if (typeof body.pkl_source === 'string' && body.pkl_source.includes('INVALID')) {
         return send(400, { error: 'pklr syntax error: unexpected token' });
       }
-      state.candidate = makeSampleConfig({
-        xdpBlocklist: ['198.51.100.0/24', '192.0.2.0/24', '203.0.113.0/24'],
-      });
-      state.candidatePkl = body.pkl_source ?? state.runningPkl;
+      if (body.config && typeof body.config === 'object') {
+        state.candidate = body.config;
+        state.candidatePkl = `${state.runningPkl}\n// structured update`;
+      } else {
+        state.candidate = makeSampleConfig({
+          xdpBlocklist: ['198.51.100.0/24', '192.0.2.0/24', '203.0.113.0/24'],
+        });
+        state.candidatePkl = body.pkl_source ?? state.runningPkl;
+      }
       state.diff = {
-        summary: ['Added 1 blocklist CIDR'],
+        has_changes: true,
+        summary: 'blocklist +1/-0',
         xdp_blocklist: { added: ['203.0.113.0/24'], removed: [] },
       };
-      return send(200, { config: state.candidate, diff: state.diff });
+      return send(200, {
+        config: state.candidate,
+        pkl_source: state.candidatePkl,
+        diff: state.diff,
+      });
     }
     if (req.method === 'DELETE' && url.pathname === '/api/v1/candidate') {
       if (!isAuthed()) return send(401, { error: 'Unauthorized' });
@@ -188,6 +198,8 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       return send(200, {
         has_candidate: state.candidate !== null,
         diff: state.diff,
+        running_pkl: state.runningPkl,
+        candidate_pkl: state.candidatePkl,
         running_artifacts: artifactsFor(state.running),
         candidate_artifacts: state.candidate ? artifactsFor(state.candidate) : null,
       });
@@ -216,6 +228,7 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
         timestamp_unix_ms: Date.now(),
         message: body.message ?? `Commit #${state.revision}`,
         confirmed: timeout === null,
+        git_commit: 'abc1234',
         summary: {
           interfaces: 2,
           neighbors: 1,
@@ -341,6 +354,7 @@ test('build.mjs compiles TypeScript modules and copies static assets with zero C
     'src/components/firewall.js',
     'src/components/studio.js',
     'src/components/history.js',
+    'src/components/changes_drawer.js',
   ];
 
   for (const rel of expectedJs) {
@@ -430,7 +444,7 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
   const srv = await startMockServer({ requireAuth: false });
   try {
     const { GardenwallApiClient } = await import('../dist/src/api.js');
-    const { AppStore } = await import('../dist/src/state.js');
+    const { AppStore, countPendingChanges } = await import('../dist/src/state.js');
     const { renderAppHtml } = await import('../dist/src/main.js');
 
     const api = new GardenwallApiClient({ baseUrl: srv.baseUrl, storage: createMemoryStorage() });
@@ -440,7 +454,33 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     let st = store.getState();
     assert.equal(st.loading, false);
     assert.equal(st.running.revision, 1);
+    assert.equal(st.advancedMode, false);
     assert.match(st.editorSource, /rev 1/);
+
+    // Standard mode hides Config Studio, Packet Simulator, and raw frr.conf/nftables
+    const standardOverviewHtml = renderAppHtml(st);
+    assert.doesNotMatch(standardOverviewHtml, /data-nav="studio"/);
+    assert.match(standardOverviewHtml, /data-action="toggle-changes-drawer"[^>]*>\s*Clean\s*</);
+    store.setActiveTab('blocklist');
+    assert.doesNotMatch(renderAppHtml(store.getState()), /Interactive Packet Simulator/);
+
+    // Structured UI form staging + Pending Changes drawer Git diff
+    const nextCfg = structuredClone(st.running.config);
+    nextCfg.xdpBlocklist.push('203.0.113.0/24');
+    const okStructured = await store.stageConfig(nextCfg, 'Staged CIDR');
+    assert.equal(okStructured, true);
+    assert.equal(countPendingChanges(store.getState().diff?.diff ?? null), 1);
+    store.setChangesDrawerOpen(true);
+    const drawerHtml = renderAppHtml(store.getState());
+    assert.match(drawerHtml, /Changes \(1\)/);
+    assert.match(drawerHtml, /Git-Style Config Diff/);
+    assert.match(drawerHtml, /\+ \/\/ structured update/);
+    store.setChangesDrawerOpen(false);
+
+    // Toggle Advanced Mode ON -> reveals Config Studio & Packet Simulator
+    store.setAdvancedMode(true);
+    assert.match(renderAppHtml(store.getState()), /data-nav="studio"/);
+    assert.match(renderAppHtml(store.getState()), /Interactive Packet Simulator/);
 
     // Stage invalid -> inline studioError
     const failStage = await store.stageCandidate('INVALID');
@@ -475,6 +515,7 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
       assert.match(html, /COMMIT-CONFIRM ACTIVE/);
       assert.match(html, /00:12/);
     }
+    assert.match(renderAppHtml(store.getState()), /git:abc1234/);
 
     // Confirm commit
     const okConfirm = await store.confirmCommit();

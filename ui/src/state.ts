@@ -1,10 +1,13 @@
 import { ApiError, GardenwallApiClient, ReconnectingWsClient } from './api.js';
 import type {
   AppState,
+  ConfigDiff,
+  ConfigDiffSection,
   DataplaneTelemetry,
   NavTab,
   PacketSimRequest,
   PendingConfirmInfo,
+  RouterConfig,
   ToastItem,
   WsEvent,
 } from './types.js';
@@ -12,6 +15,7 @@ import type {
 export type StateListener = (state: AppState) => void;
 
 const THEME_STORAGE_KEY = 'gardenwall_theme';
+const ADVANCED_STORAGE_KEY = 'gardenwall_advanced_mode';
 
 function loadInitialTheme(): 'dark' | 'light' {
   try {
@@ -25,9 +29,57 @@ function loadInitialTheme(): 'dark' | 'light' {
   return 'dark';
 }
 
+function loadInitialAdvancedMode(): boolean {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      return localStorage.getItem(ADVANCED_STORAGE_KEY) === 'true';
+    }
+  } catch {
+    // ignore
+  }
+  return false;
+}
+
+export function getWorkingConfig(state: AppState): RouterConfig | null {
+  if (state.status?.has_candidate && state.candidate?.config) {
+    return state.candidate.config;
+  }
+  return state.candidate?.config ?? state.running?.config ?? state.status?.running ?? null;
+}
+
+export function countPendingChanges(diff: ConfigDiff | null): number {
+  if (!diff || !diff.has_changes) return 0;
+  let count = 0;
+  const countSection = (sec: unknown) => {
+    if (!sec || typeof sec !== 'object') return;
+    const s = sec as ConfigDiffSection;
+    if (Array.isArray(s.added)) count += s.added.length;
+    if (Array.isArray(s.removed)) count += s.removed.length;
+    if (Array.isArray(s.modified)) count += s.modified.length;
+  };
+  countSection(diff.interfaces);
+  countSection(diff.xdp_blocklist ?? diff.xdpBlocklist);
+  countSection(diff.firewall_rules ?? diff.firewallRules);
+  countSection(diff.snat_rules ?? diff.snatRules);
+  if (diff.routing && typeof diff.routing === 'object') {
+    const r = diff.routing as Record<string, unknown>;
+    if (r.asn_changed) count += 1;
+    if (r.router_id_changed) count += 1;
+    if (Array.isArray(r.neighbors_added)) count += r.neighbors_added.length;
+    if (Array.isArray(r.neighbors_removed)) count += r.neighbors_removed.length;
+    if (r.prefix_lists_changed) count += 1;
+    if (r.route_maps_changed) count += 1;
+  }
+  if (diff.default_input_policy) count += 1;
+  if (diff.default_forward_policy) count += 1;
+  return count > 0 ? count : 1;
+}
+
 export function createInitialState(hasToken: boolean): AppState {
   return {
     theme: loadInitialTheme(),
+    advancedMode: loadInitialAdvancedMode(),
+    changesDrawerOpen: false,
     activeTab: 'overview',
     loading: true,
     wsConnected: false,
@@ -121,6 +173,26 @@ export class AppStore {
 
   toggleTheme(): void {
     this.setTheme(this.state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  setAdvancedMode(enabled: boolean): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(ADVANCED_STORAGE_KEY, enabled ? 'true' : 'false');
+      }
+    } catch {
+      // ignore
+    }
+    const nextTab = !enabled && this.state.activeTab === 'studio' ? 'overview' : this.state.activeTab;
+    this.setState({ advancedMode: enabled, activeTab: nextTab });
+  }
+
+  toggleAdvancedMode(): void {
+    this.setAdvancedMode(!this.state.advancedMode);
+  }
+
+  setChangesDrawerOpen(open: boolean): void {
+    this.setState({ changesDrawerOpen: open });
   }
 
   setActiveTab(tab: NavTab): void {
@@ -419,11 +491,32 @@ export class AppStore {
     }
   }
 
+  async stageConfig(config: RouterConfig, successTitle: string = 'Change staged'): Promise<boolean> {
+    this.setState({ studioBusy: true, studioError: null });
+    try {
+      await this.api.stageCandidate({ config });
+      this.setState({ editorDirty: false, studioBusy: false, studioError: null });
+      await this.refreshAll();
+      this.addToast('success', successTitle, 'Review pending changes to apply & commit.');
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'Stage configuration');
+      this.setState({ studioBusy: false, studioError: msg });
+      this.addToast('error', 'Validation failed', msg);
+      return false;
+    }
+  }
+
   async discardCandidate(): Promise<boolean> {
     this.setState({ studioBusy: true, studioError: null });
     try {
       await this.api.discardCandidate();
-      this.setState({ editorDirty: false, studioBusy: false, studioError: null });
+      this.setState({
+        editorDirty: false,
+        studioBusy: false,
+        studioError: null,
+        changesDrawerOpen: false,
+      });
       await this.refreshAll();
       this.addToast('info', 'Candidate discarded');
       return true;
@@ -451,6 +544,7 @@ export class AppStore {
         studioError: null,
         commitMessage: '',
         editorDirty: false,
+        changesDrawerOpen: false,
       });
       await this.refreshAll();
       if (res.pending_confirm) {

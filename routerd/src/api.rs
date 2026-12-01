@@ -169,11 +169,13 @@ async fn get_candidate(
 struct StageCandidateRequest {
     pkl_path: Option<String>,
     pkl_source: Option<String>,
+    config: Option<RouterConfig>,
 }
 
 #[derive(Debug, Serialize)]
 struct StageCandidateResponse {
     config: RouterConfig,
+    pkl_source: String,
     diff: ConfigDiff,
 }
 
@@ -181,19 +183,25 @@ async fn post_candidate(
     State(state): State<AppState>,
     Json(req): Json<StageCandidateRequest>,
 ) -> Result<Json<StageCandidateResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let res = if let Some(source) = req.pkl_source {
-        state.commit.stage_pkl_source(&source).await
+    let res = if let Some(cfg) = req.config {
+        state.commit.stage_config(cfg).await
+    } else if let Some(source) = req.pkl_source {
+        state.commit.stage_pkl_source_with_source(&source).await
     } else if let Some(path) = req.pkl_path {
-        state.commit.stage_pkl_path(&path).await
+        state.commit.stage_pkl_path_with_source(&path).await
     } else {
         return Err(err_resp(
             StatusCode::BAD_REQUEST,
-            "either pkl_path or pkl_source must be provided",
+            "either config, pkl_path, or pkl_source must be provided",
         ));
     };
 
     match res {
-        Ok((config, diff)) => Ok(Json(StageCandidateResponse { config, diff })),
+        Ok((config, pkl_source, diff)) => Ok(Json(StageCandidateResponse {
+            config,
+            pkl_source,
+            diff,
+        })),
         Err(e) => Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"))),
     }
 }
@@ -218,6 +226,8 @@ async fn delete_candidate(
 struct DiffResponse {
     has_candidate: bool,
     diff: ConfigDiff,
+    running_pkl: String,
+    candidate_pkl: Option<String>,
     running_artifacts: RenderedArtifacts,
     candidate_artifacts: Option<RenderedArtifacts>,
 }
@@ -233,6 +243,8 @@ async fn get_diff(
     Ok(Json(DiffResponse {
         has_candidate: snap.has_candidate,
         diff: snap.diff,
+        running_pkl: snap.running_pkl,
+        candidate_pkl: snap.candidate_pkl,
         running_artifacts: snap.running_artifacts,
         candidate_artifacts: snap.candidate_artifacts,
     }))
@@ -778,5 +790,44 @@ xdpBlocklist = new { "198.51.100.0/24" }
             std::str::from_utf8(&bytes).unwrap(),
             "<html>gardenwall-ui</html>"
         );
+    }
+
+    #[tokio::test]
+    async fn stage_structured_config_round_trips_and_exposes_diff_pkl() {
+        let (mgr, _backend) = make_commit_manager();
+        let (_, mut cfg, _) = mgr.running().await;
+        cfg.xdp_blocklist.push("198.18.0.0/15".to_string());
+
+        let app = build_router(mgr, None, None);
+        let payload = serde_json::json!({ "config": cfg }).to_string();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/candidate")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert!(body["pkl_source"].as_str().unwrap().contains("198.18.0.0/15"));
+        assert_eq!(body["diff"]["xdp_blocklist"]["added"][0], "198.18.0.0/15");
+
+        let diff_resp = app
+            .oneshot(Request::get("/api/v1/diff").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (d_status, d_body) = read_json(diff_resp).await;
+        assert_eq!(d_status, StatusCode::OK);
+        assert!(d_body["running_pkl"].is_string());
+        assert!(d_body["candidate_pkl"]
+            .as_str()
+            .unwrap()
+            .contains("198.18.0.0/15"));
     }
 }

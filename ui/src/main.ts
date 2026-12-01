@@ -1,6 +1,7 @@
 import { GardenwallApiClient } from './api.js';
 import { renderAuthModal, renderConfirmBanner, renderToastStack } from './components/banner.js';
 import { renderBlocklist } from './components/blocklist.js';
+import { renderChangesDrawer } from './components/changes_drawer.js';
 import { renderFirewall } from './components/firewall.js';
 import { renderHistory } from './components/history.js';
 import { renderInterfaces } from './components/interfaces.js';
@@ -8,13 +9,14 @@ import { renderOverview } from './components/overview.js';
 import { renderRouting } from './components/routing.js';
 import { copyElementText, modeBadge } from './components/shared.js';
 import { renderStudio } from './components/studio.js';
-import { AppStore } from './state.js';
-import type { AppState, NavTab } from './types.js';
+import { AppStore, countPendingChanges, getWorkingConfig } from './state.js';
+import type { Action, AppState, Chain, NavTab, Proto, RouterConfig, Zone } from './types.js';
 import { escapeHtml, formatCountdown } from './utils.js';
 
 interface NavItemDef {
   id: NavTab;
-  label: string;
+  label: string | ((state: AppState) => string);
+  advancedOnly?: boolean;
   count?: (state: AppState) => string | number | null;
 }
 
@@ -23,27 +25,39 @@ const NAV_ITEMS: NavItemDef[] = [
   {
     id: 'interfaces',
     label: 'Interfaces & Fast Path',
-    count: (s) => (s.running ? Object.keys(s.running.config.interfaces).length : null),
+    count: (s) => {
+      const cfg = getWorkingConfig(s);
+      return cfg ? Object.keys(cfg.interfaces).length : null;
+    },
   },
   {
     id: 'blocklist',
-    label: 'XDP Blocklist & Sim',
-    count: (s) => (s.running ? s.running.config.xdpBlocklist.length : null),
+    label: (s) => (s.advancedMode ? 'XDP Blocklist & Sim' : 'XDP Blocklist'),
+    count: (s) => {
+      const cfg = getWorkingConfig(s);
+      return cfg ? cfg.xdpBlocklist.length : null;
+    },
   },
   {
     id: 'routing',
-    label: 'Routing (BGP / FRR)',
-    count: (s) => (s.running ? s.running.config.routing.neighbors.length : null),
+    label: (s) => (s.advancedMode ? 'Routing (BGP / FRR)' : 'Routing (BGP)'),
+    count: (s) => {
+      const cfg = getWorkingConfig(s);
+      return cfg ? cfg.routing.neighbors.length : null;
+    },
   },
   {
     id: 'firewall',
     label: 'Firewall & SNAT',
-    count: (s) =>
-      s.running ? s.running.config.firewallRules.length + s.running.config.snatRules.length : null,
+    count: (s) => {
+      const cfg = getWorkingConfig(s);
+      return cfg ? cfg.firewallRules.length + cfg.snatRules.length : null;
+    },
   },
   {
     id: 'studio',
     label: 'Config Studio',
+    advancedOnly: true,
     count: (s) => (s.status?.has_candidate ? 'DIFF' : null),
   },
   {
@@ -52,6 +66,16 @@ const NAV_ITEMS: NavItemDef[] = [
     count: (s) => s.history?.revisions.length ?? s.status?.history_len ?? null,
   },
 ];
+
+function navLabel(item: NavItemDef, state: AppState): string {
+  return typeof item.label === 'function' ? item.label(state) : item.label;
+}
+
+function cloneWorkingConfig(state: AppState): RouterConfig | null {
+  const cfg = getWorkingConfig(state);
+  if (!cfg) return null;
+  return JSON.parse(JSON.stringify(cfg)) as RouterConfig;
+}
 
 function renderActiveView(state: AppState): string {
   switch (state.activeTab) {
@@ -73,8 +97,11 @@ function renderActiveView(state: AppState): string {
 }
 
 export function renderAppHtml(state: AppState): string {
-  const activeMeta = NAV_ITEMS.find((n) => n.id === state.activeTab) ?? NAV_ITEMS[0];
+  const visibleNav = NAV_ITEMS.filter((item) => !item.advancedOnly || state.advancedMode);
+  const activeMeta = visibleNav.find((n) => n.id === state.activeTab) ?? visibleNav[0];
   const authRequired = Boolean(state.health?.auth_required || state.status?.auth_required);
+  const hasCandidate = Boolean(state.status?.has_candidate);
+  const pendingCount = hasCandidate ? countPendingChanges(state.diff?.diff ?? null) : 0;
 
   return `
     <div class="console-shell">
@@ -88,7 +115,7 @@ export function renderAppHtml(state: AppState): string {
         </div>
 
         <nav class="nav-list" aria-label="Console navigation">
-          ${NAV_ITEMS.map((item) => {
+          ${visibleNav.map((item) => {
             const badge = item.count ? item.count(state) : null;
             return `
               <button
@@ -96,7 +123,7 @@ export function renderAppHtml(state: AppState): string {
                 class="nav-item ${state.activeTab === item.id ? 'active' : ''}"
                 data-nav="${escapeHtml(item.id)}"
               >
-                <span class="nav-label">${escapeHtml(item.label)}</span>
+                <span class="nav-label">${escapeHtml(navLabel(item, state))}</span>
                 ${badge !== null && badge !== undefined ? `<span class="nav-count">${escapeHtml(badge)}</span>` : ''}
               </button>
             `;
@@ -117,12 +144,26 @@ export function renderAppHtml(state: AppState): string {
       <div class="main-column">
         <header class="topbar">
           <div class="topbar-left">
-            <h1 class="topbar-title">${escapeHtml(activeMeta.label)}</h1>
+            <h1 class="topbar-title">${escapeHtml(navLabel(activeMeta, state))}</h1>
             ${modeBadge(state.health?.mode ?? state.status?.mode ?? state.telemetry?.mode)}
-            ${state.status?.has_candidate ? '<span class="badge badge-wan">CANDIDATE STAGED</span>' : ''}
+            ${hasCandidate ? '<span class="badge badge-wan">CANDIDATE STAGED</span>' : ''}
           </div>
 
           <div class="topbar-actions">
+            <button
+              type="button"
+              class="btn btn-sm ${hasCandidate ? 'btn-warning-pill' : ''}"
+              data-action="toggle-changes-drawer"
+            >
+              ${hasCandidate ? `Changes (${escapeHtml(pendingCount)})` : 'Clean'}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm ${state.advancedMode ? 'btn-primary' : ''}"
+              data-action="toggle-advanced-mode"
+            >
+              ${state.advancedMode ? 'Advanced: ON' : 'Advanced'}
+            </button>
             <button type="button" class="btn btn-sm" data-action="open-auth">
               ${
                 state.hasToken
@@ -152,6 +193,7 @@ export function renderAppHtml(state: AppState): string {
       </div>
     </div>
 
+    ${renderChangesDrawer(state)}
     ${renderAuthModal(state)}
     ${renderToastStack(state)}
   `;
@@ -220,6 +262,8 @@ export function mountApp(root: HTMLElement): () => void {
       prevSnapshot.activeTab === state.activeTab &&
       prevSnapshot.toasts === state.toasts &&
       prevSnapshot.authModalOpen === state.authModalOpen &&
+      prevSnapshot.changesDrawerOpen === state.changesDrawerOpen &&
+      prevSnapshot.advancedMode === state.advancedMode &&
       prevSnapshot.studioBusy === state.studioBusy;
 
     if (timerOnlyChanged) {
@@ -240,6 +284,11 @@ export function mountApp(root: HTMLElement): () => void {
   root.addEventListener('click', (ev) => {
     const target = ev.target;
     if (!(target instanceof Element)) return;
+
+    if (target instanceof HTMLElement && target.dataset.drawerBackdrop === 'true') {
+      store.setChangesDrawerOpen(false);
+      return;
+    }
 
     const navEl = target.closest<HTMLElement>('[data-nav]');
     if (navEl) {
@@ -275,6 +324,77 @@ export function mountApp(root: HTMLElement): () => void {
       return;
     }
 
+    const fpEl = target.closest<HTMLElement>('[data-toggle-fastpath]');
+    if (fpEl) {
+      const name = fpEl.dataset.toggleFastpath;
+      const cfg = cloneWorkingConfig(store.getState());
+      if (name && cfg && cfg.interfaces[name]) {
+        cfg.interfaces[name].fastPath = !cfg.interfaces[name].fastPath;
+        void store.stageConfig(
+          cfg,
+          `Fast Path ${cfg.interfaces[name].fastPath ? 'enabled' : 'disabled'} on ${name}`,
+        );
+      }
+      return;
+    }
+
+    const rmIfaceEl = target.closest<HTMLElement>('[data-remove-interface]');
+    if (rmIfaceEl) {
+      const name = rmIfaceEl.dataset.removeInterface;
+      const cfg = cloneWorkingConfig(store.getState());
+      if (name && cfg && cfg.interfaces[name]) {
+        delete cfg.interfaces[name];
+        void store.stageConfig(cfg, `Interface ${name} removed`);
+      }
+      return;
+    }
+
+    const rmBlockEl = target.closest<HTMLElement>('[data-remove-blocklist]');
+    if (rmBlockEl) {
+      const cidr = rmBlockEl.dataset.removeBlocklist;
+      const cfg = cloneWorkingConfig(store.getState());
+      if (cidr && cfg) {
+        cfg.xdpBlocklist = cfg.xdpBlocklist.filter((c) => c !== cidr);
+        void store.stageConfig(cfg, `Removed ${cidr} from blocklist`);
+      }
+      return;
+    }
+
+    const rmNeighborEl = target.closest<HTMLElement>('[data-remove-neighbor]');
+    if (rmNeighborEl) {
+      const idx = Number(rmNeighborEl.dataset.removeNeighbor);
+      const cfg = cloneWorkingConfig(store.getState());
+      if (Number.isFinite(idx) && cfg && cfg.routing.neighbors[idx]) {
+        const peer = cfg.routing.neighbors[idx].peerIp;
+        cfg.routing.neighbors.splice(idx, 1);
+        void store.stageConfig(cfg, `Removed BGP neighbor ${peer}`);
+      }
+      return;
+    }
+
+    const rmFwEl = target.closest<HTMLElement>('[data-remove-fw]');
+    if (rmFwEl) {
+      const idx = Number(rmFwEl.dataset.removeFw);
+      const cfg = cloneWorkingConfig(store.getState());
+      if (Number.isFinite(idx) && cfg && cfg.firewallRules[idx]) {
+        const ruleName = cfg.firewallRules[idx].name;
+        cfg.firewallRules.splice(idx, 1);
+        void store.stageConfig(cfg, `Removed firewall rule ${ruleName}`);
+      }
+      return;
+    }
+
+    const rmSnatEl = target.closest<HTMLElement>('[data-remove-snat]');
+    if (rmSnatEl) {
+      const idx = Number(rmSnatEl.dataset.removeSnat);
+      const cfg = cloneWorkingConfig(store.getState());
+      if (Number.isFinite(idx) && cfg && cfg.snatRules[idx]) {
+        cfg.snatRules.splice(idx, 1);
+        void store.stageConfig(cfg, 'Removed SNAT rule');
+      }
+      return;
+    }
+
     const actionEl = target.closest<HTMLElement>('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
@@ -282,6 +402,23 @@ export function mountApp(root: HTMLElement): () => void {
     switch (action) {
       case 'toggle-theme':
         store.toggleTheme();
+        break;
+      case 'toggle-advanced-mode':
+        store.toggleAdvancedMode();
+        break;
+      case 'enable-advanced-mode':
+        store.setAdvancedMode(true);
+        break;
+      case 'toggle-changes-drawer':
+        store.setChangesDrawerOpen(!store.getState().changesDrawerOpen);
+        break;
+      case 'close-changes-drawer':
+        store.setChangesDrawerOpen(false);
+        break;
+      case 'open-studio-from-drawer':
+        store.setChangesDrawerOpen(false);
+        store.setAdvancedMode(true);
+        store.setActiveTab('studio');
         break;
       case 'refresh-all':
         void store.refreshAll();
@@ -331,7 +468,10 @@ export function mountApp(root: HTMLElement): () => void {
           badge.style.display = store.getState().editorDirty ? 'inline-flex' : 'none';
         }
       }
-    } else if (target instanceof HTMLInputElement && target.id === 'commit-message-input') {
+    } else if (
+      target instanceof HTMLInputElement &&
+      (target.id === 'commit-message-input' || target.id === 'drawer-commit-message-input')
+    ) {
       store.setCommitMessage(target.value, false);
     } else if (
       (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) &&
@@ -353,9 +493,21 @@ export function mountApp(root: HTMLElement): () => void {
 
   root.addEventListener('change', (ev) => {
     const target = ev.target;
-    if (target instanceof HTMLSelectElement && target.id === 'commit-timeout-select') {
+    if (
+      target instanceof HTMLSelectElement &&
+      (target.id === 'commit-timeout-select' || target.id === 'drawer-commit-timeout-select')
+    ) {
       const val = target.value.trim();
       store.setConfirmTimeoutSecs(val ? Number(val) : null);
+    } else if (target instanceof HTMLSelectElement && target.dataset.policyChain) {
+      const chain = target.dataset.policyChain;
+      const val = target.value === 'drop' ? 'drop' : 'accept';
+      const cfg = cloneWorkingConfig(store.getState());
+      if (cfg) {
+        if (chain === 'input') cfg.defaultInputPolicy = val;
+        if (chain === 'forward') cfg.defaultForwardPolicy = val;
+        void store.stageConfig(cfg, `Updated default ${chain} policy to ${val}`);
+      }
     }
   });
 
@@ -369,6 +521,119 @@ export function mountApp(root: HTMLElement): () => void {
       if (input instanceof HTMLInputElement) {
         store.saveAuthToken(input.value);
       }
+      return;
+    }
+
+    if (form.id === 'add-interface-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const name = String(fd.get('name') ?? '').trim();
+      const device = String(fd.get('device') ?? '').trim();
+      const zone = String(fd.get('zone') ?? 'lan').trim() as Zone;
+      const addresses = String(fd.get('addresses') ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const vrfRaw = String(fd.get('vrf') ?? '').trim();
+      const fastPath = fd.get('fastPath') !== null;
+      if (!name || !device || addresses.length === 0) return;
+      cfg.interfaces[name] = {
+        device,
+        vrf: vrfRaw || null,
+        addresses,
+        zone,
+        fastPath,
+      };
+      void store.stageConfig(cfg, `Staged interface ${name}`);
+      return;
+    }
+
+    if (form.id === 'add-blocklist-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const cidr = String(fd.get('cidr') ?? '').trim();
+      if (!cidr) return;
+      if (!cfg.xdpBlocklist.includes(cidr)) {
+        cfg.xdpBlocklist.push(cidr);
+      }
+      void store.stageConfig(cfg, `Staged blocklist CIDR ${cidr}`);
+      return;
+    }
+
+    if (form.id === 'update-bgp-base-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const asn = Number(fd.get('asn'));
+      const routerId = String(fd.get('routerId') ?? '').trim();
+      if (Number.isFinite(asn) && asn > 0 && routerId) {
+        cfg.routing.asn = asn;
+        cfg.routing.routerId = routerId;
+        void store.stageConfig(cfg, `Staged BGP AS ${asn}`);
+      }
+      return;
+    }
+
+    if (form.id === 'add-bgp-neighbor-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const peerIp = String(fd.get('peerIp') ?? '').trim();
+      const remoteAsn = Number(fd.get('remoteAsn'));
+      const description = String(fd.get('description') ?? '').trim() || 'unnamed';
+      if (!peerIp || !Number.isFinite(remoteAsn)) return;
+      cfg.routing.neighbors.push({
+        peerIp,
+        remoteAsn,
+        description,
+        importPolicy: null,
+        exportPolicy: null,
+      });
+      void store.stageConfig(cfg, `Staged BGP neighbor ${peerIp}`);
+      return;
+    }
+
+    if (form.id === 'add-firewall-rule-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const name = String(fd.get('name') ?? '').trim();
+      const chain = String(fd.get('chain') ?? 'forward').trim() as Chain;
+      const action = String(fd.get('action') ?? 'accept').trim() as Action;
+      const srcCidr = String(fd.get('srcCidr') ?? '').trim();
+      const protocol = String(fd.get('protocol') ?? 'tcp').trim() as Proto;
+      const portRaw = String(fd.get('dstPort') ?? '').trim();
+      const dstPort = portRaw ? Number(portRaw) : null;
+      if (!name || !srcCidr) return;
+      cfg.firewallRules.push({
+        name,
+        chain,
+        action,
+        srcCidr,
+        dstPort: dstPort !== null && Number.isFinite(dstPort) ? dstPort : null,
+        protocol,
+      });
+      void store.stageConfig(cfg, `Staged firewall rule ${name}`);
+      return;
+    }
+
+    if (form.id === 'add-snat-rule-form') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg) return;
+      const fd = new FormData(form);
+      const outboundInterface = String(fd.get('outboundInterface') ?? '').trim();
+      const srcCidr = String(fd.get('srcCidr') ?? '').trim();
+      if (!outboundInterface || !srcCidr) return;
+      cfg.snatRules.push({ outboundInterface, srcCidr });
+      void store.stageConfig(cfg, `Staged SNAT rule for ${outboundInterface}`);
       return;
     }
 

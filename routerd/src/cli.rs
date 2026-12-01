@@ -1,6 +1,7 @@
 use crate::{
     api,
     commit::CommitManager,
+    git_store::GitConfigStore,
     types::{DataplaneBackend, RouterConfig},
 };
 use anyhow::{bail, Context, Result};
@@ -84,6 +85,14 @@ pub struct ServeArgs {
     /// Disable Bearer authentication on mutating endpoints
     #[arg(long)]
     pub no_auth: bool,
+
+    /// Directory for Git-backed configuration revision history
+    #[arg(long, default_value = ".gardenwall-state/history")]
+    pub git_state_dir: PathBuf,
+
+    /// Disable Git-backed configuration history
+    #[arg(long)]
+    pub no_git_history: bool,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,12 +201,37 @@ pub async fn run_serve(args: ServeArgs, backend: Arc<dyn DataplaneBackend>) -> R
     );
 
     let auth_token = resolve_auth_token(&args)?;
-    let commit = Arc::new(CommitManager::new(
-        initial_cfg,
-        initial_pkl,
-        backend,
-        args.config_dir.clone(),
-    ));
+    let git_store = if args.no_git_history {
+        None
+    } else {
+        match GitConfigStore::init(args.git_state_dir.clone()).await {
+            Ok(store) => {
+                tracing::info!(
+                    dir = %store.repo_dir().display(),
+                    "initialized Git-backed configuration history"
+                );
+                Some(Arc::new(store))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    dir = %args.git_state_dir.display(),
+                    "failed initializing Git config store (continuing with in-memory history): {e:#}"
+                );
+                None
+            }
+        }
+    };
+
+    let commit = Arc::new(
+        CommitManager::with_git_store(
+            initial_cfg,
+            initial_pkl,
+            backend,
+            args.config_dir.clone(),
+            git_store,
+        )
+        .await,
+    );
     let router = api::build_router(commit, auth_token, args.ui_dir.clone());
 
     if let Some(sock_path) = args.unix_socket {
@@ -502,6 +536,8 @@ mod tests {
             ui_dir: None,
             auth_token: None,
             no_auth: true,
+            git_state_dir: "/tmp/git-hist".into(),
+            no_git_history: false,
         };
         assert!(resolve_auth_token(&args).unwrap().is_none());
 

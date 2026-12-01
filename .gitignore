@@ -2,5 +2,6 @@
 routerd-ebpf/target
 ui/dist
 .pklr-cache
+.gardenwall-state/
 *.swp
 .DS_Store

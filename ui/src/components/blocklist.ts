@@ -1,68 +1,109 @@
+import { getWorkingConfig } from '../state.js';
 import type { AppState } from '../types.js';
 import { escapeHtml, formatNumber } from '../utils.js';
 import { verdictBadge } from './shared.js';
 
 export function renderBlocklist(state: AppState): string {
-  const cfg = state.running?.config ?? state.status?.running;
-  const entries = state.telemetry?.blocklist_entries ?? [];
+  const cfg = getWorkingConfig(state);
+  const runningCidrs = new Set(state.running?.config.xdpBlocklist ?? []);
+  const workingCidrs = cfg?.xdpBlocklist ?? [];
+  const telemetryMap = new Map(
+    (state.telemetry?.blocklist_entries ?? []).map((e) => [e.cidr, e]),
+  );
   const ifaceNames = cfg ? Object.keys(cfg.interfaces) : [];
 
   const defaultIface = state.lastSimRequest?.ingress_interface ?? ifaceNames[0] ?? 'wan0';
-  const defaultSrc = state.lastSimRequest?.src_ip ?? entries[0]?.cidr.split('/')[0] ?? '198.51.100.42';
+  const defaultSrc =
+    state.lastSimRequest?.src_ip ?? workingCidrs[0]?.split('/')[0] ?? '198.51.100.42';
   const defaultDst = state.lastSimRequest?.dst_ip ?? '10.10.0.10';
   const defaultTtl = state.lastSimRequest?.ttl ?? 64;
   const defaultVlan = state.lastSimRequest?.vlan_id ?? '';
 
   const sim = state.lastSimResult;
 
-  return `
-    <div class="grid-2">
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">XDP LPM Trie Blocklist</h2>
-            <div class="card-subtitle">Stateless ingress drop table (<span class="mono">XDP_BLOCKLIST</span>)</div>
-          </div>
-          <button type="button" class="btn btn-sm" data-action="refresh-telemetry">Refresh Telemetry</button>
+  const blocklistCard = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">XDP LPM Trie Blocklist</h2>
+          <div class="card-subtitle">Stateless ingress drop table (<span class="mono">XDP_BLOCKLIST</span>)</div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>CIDR</th>
-                <th>Prefix Len</th>
-                <th>Verdict</th>
-                <th>Hit Count</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${
-                entries.length === 0
-                  ? '<tr><td colspan="4" class="card-subtitle">No blocklist entries active</td></tr>'
-                  : entries
-                      .map(
-                        (e) => `
-                        <tr>
-                          <td class="mono"><strong>${escapeHtml(e.cidr)}</strong></td>
-                          <td class="mono">/${escapeHtml(e.prefix_len)}</td>
-                          <td>${verdictBadge(e.verdict)}</td>
-                          <td class="mono"><strong>${formatNumber(e.hit_count)}</strong></td>
-                        </tr>
-                      `,
-                      )
-                      .join('')
-              }
-            </tbody>
-          </table>
-        </div>
+        <button type="button" class="btn btn-sm" data-action="refresh-telemetry">Refresh Telemetry</button>
       </div>
+      <div class="card-body" style="border-bottom: 1px solid var(--border-subtle);">
+        <form id="add-blocklist-form" class="toolbar-row">
+          <input
+            id="blocklist-cidr-input"
+            name="cidr"
+            class="input mono"
+            style="max-width: 260px;"
+            placeholder="198.18.0.0/15"
+            required
+          />
+          <button type="submit" class="btn btn-primary btn-sm" ${state.studioBusy ? 'disabled' : ''}>
+            Add Blocklist CIDR
+          </button>
+        </form>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>CIDR</th>
+              <th>Prefix Len</th>
+              <th>Verdict</th>
+              <th>Hit Count</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${
+              workingCidrs.length === 0
+                ? '<tr><td colspan="5" class="card-subtitle">No blocklist entries configured</td></tr>'
+                : workingCidrs
+                    .map((cidr) => {
+                      const stat = telemetryMap.get(cidr);
+                      const prefixLen = stat?.prefix_len ?? Number(cidr.split('/')[1] ?? 32);
+                      const isStaged = !runningCidrs.has(cidr);
+                      return `
+                        <tr>
+                          <td class="mono">
+                            <strong>${escapeHtml(cidr)}</strong>
+                            ${isStaged ? '<span class="badge badge-wan">STAGED</span>' : ''}
+                          </td>
+                          <td class="mono">/${escapeHtml(prefixLen)}</td>
+                          <td>${verdictBadge(stat?.verdict ?? 'DROP')}</td>
+                          <td class="mono"><strong>${formatNumber(stat?.hit_count ?? 0)}</strong></td>
+                          <td>
+                            <button
+                              type="button"
+                              class="btn btn-danger btn-sm"
+                              data-remove-blocklist="${escapeHtml(cidr)}"
+                              ${state.studioBusy ? 'disabled' : ''}
+                            >
+                              Remove
+                            </button>
+                          </td>
+                        </tr>
+                      `;
+                    })
+                    .join('')
+            }
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
 
+  const simulatorCard = state.advancedMode
+    ? `
       <div class="card">
         <div class="card-header">
           <div>
             <h2 class="card-title">Interactive Packet Simulator</h2>
             <div class="card-subtitle">Trace an IPv4 packet through XDP blocklist &amp; fast-path FIB lookup</div>
           </div>
+          <span class="badge badge-mgmt">ADVANCED</span>
         </div>
         <div class="card-body">
           <form id="packet-sim-form">
@@ -144,6 +185,20 @@ export function renderBlocklist(state: AppState): string {
           }
         </div>
       </div>
-    </div>
-  `;
+    `
+    : '';
+
+  if (!state.advancedMode) {
+    return `
+      ${blocklistCard}
+      <div class="notice">
+        <div class="toolbar-row" style="justify-content: space-between; width: 100%;">
+          <span>Need to trace packets through XDP? Enable <strong>Advanced Mode</strong> to access the interactive Packet Simulator.</span>
+          <button type="button" class="btn btn-sm" data-action="enable-advanced-mode">Enable Advanced Mode</button>
+        </div>
+      </div>
+    `;
+  }
+
+  return `<div class="grid-2">${blocklistCard}${simulatorCard}</div>`;
 }

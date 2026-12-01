@@ -31,6 +31,7 @@ export function renderHistory(state: AppState): string {
                       <div>
                         <div class="timeline-meta">
                           <span class="badge ${isCurrent ? 'badge-mgmt' : 'badge-neutral'} mono">REV #${escapeHtml(rev.revision)}</span>
+                          ${rev.git_commit ? `<span class="badge badge-neutral mono">git:${escapeHtml(rev.git_commit)}</span>` : ''}
                           ${isCurrent ? '<span class="badge badge-accept">RUNNING</span>' : ''}
                           ${
                             rev.confirmed

@@ -1,5 +1,6 @@
 use crate::{
     config::{compute_diff, ConfigDiff},
+    git_store::GitConfigStore,
     types::{
         ApplyReport, DataplaneBackend, DataplaneTelemetry, RenderedArtifacts, RouterConfig,
     },
@@ -52,6 +53,7 @@ pub struct HistoryEntryInfo {
     pub timestamp_unix_ms: u64,
     pub message: Option<String>,
     pub confirmed: bool,
+    pub git_commit: Option<String>,
     pub summary: HistorySummary,
 }
 
@@ -61,6 +63,7 @@ struct HistoryEntry {
     timestamp_unix_ms: u64,
     message: Option<String>,
     confirmed: bool,
+    git_commit: Option<String>,
     config: RouterConfig,
     pkl_source: String,
     summary: HistorySummary,
@@ -73,6 +76,7 @@ impl HistoryEntry {
             timestamp_unix_ms: self.timestamp_unix_ms,
             message: self.message.clone(),
             confirmed: self.confirmed,
+            git_commit: self.git_commit.clone(),
             summary: self.summary.clone(),
         }
     }
@@ -117,6 +121,8 @@ pub struct CommitStatus {
 pub struct DiffSnapshot {
     pub has_candidate: bool,
     pub diff: ConfigDiff,
+    pub running_pkl: String,
+    pub candidate_pkl: Option<String>,
     pub running_artifacts: RenderedArtifacts,
     pub candidate_artifacts: Option<RenderedArtifacts>,
 }
@@ -175,6 +181,7 @@ pub struct CommitManager {
     state: Arc<Mutex<CommitState>>,
     backend: Arc<dyn DataplaneBackend>,
     allowed_config_dir: PathBuf,
+    git_store: Option<Arc<GitConfigStore>>,
     events: broadcast::Sender<RouterEvent>,
 }
 
@@ -190,6 +197,7 @@ impl CommitManager {
             timestamp_unix_ms: now_unix_ms(),
             message: Some("Initial configuration".to_string()),
             confirmed: true,
+            git_commit: None,
             summary: HistorySummary::from_config(&initial),
             config: initial.clone(),
             pkl_source: initial_pkl.clone(),
@@ -209,7 +217,55 @@ impl CommitManager {
             })),
             backend,
             allowed_config_dir,
+            git_store: None,
             events,
+        }
+    }
+
+    pub async fn with_git_store(
+        initial: RouterConfig,
+        initial_pkl: String,
+        backend: Arc<dyn DataplaneBackend>,
+        allowed_config_dir: PathBuf,
+        git_store: Option<Arc<GitConfigStore>>,
+    ) -> Self {
+        let mut mgr = Self::new(initial.clone(), initial_pkl.clone(), backend, allowed_config_dir);
+        mgr.git_store = git_store;
+        mgr.record_git_for_revision(1, "Initial configuration", &initial, &initial_pkl)
+            .await;
+        mgr
+    }
+
+    async fn record_git_for_revision(
+        &self,
+        revision: u64,
+        message: &str,
+        cfg: &RouterConfig,
+        pkl_source: &str,
+    ) {
+        let Some(store) = &self.git_store else {
+            return;
+        };
+        let artifacts = match self.backend.preview(cfg) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("failed rendering artifacts for git revision #{revision}: {e:#}");
+                return;
+            }
+        };
+        match store
+            .record_revision(revision, message, pkl_source, &artifacts)
+            .await
+        {
+            Ok(sha) => {
+                let mut st = self.state.lock().await;
+                if let Some(entry) = st.history.iter_mut().rev().find(|h| h.revision == revision) {
+                    entry.git_commit = Some(sha);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("failed recording git commit for revision #{revision}: {e:#}");
+            }
         }
     }
 
@@ -256,25 +312,62 @@ impl CommitManager {
     }
 
     pub async fn diff(&self) -> Result<DiffSnapshot> {
-        let (running, candidate) = {
+        let (running, running_pkl, candidate) = {
             let st = self.state.lock().await;
-            (st.running.clone(), st.candidate.as_ref().map(|(c, _)| c.clone()))
+            (st.running.clone(), st.running_pkl.clone(), st.candidate.clone())
         };
         let running_artifacts = self.backend.preview(&running)?;
-        let (has_candidate, diff, candidate_artifacts) = match candidate {
-            Some(ref cand) => {
+        let (has_candidate, diff, candidate_pkl, candidate_artifacts) = match candidate {
+            Some((ref cand, ref cand_pkl)) => {
                 let d = compute_diff(&running, cand);
                 let art = self.backend.preview(cand)?;
-                (true, d, Some(art))
+                (true, d, Some(cand_pkl.clone()), Some(art))
             }
-            None => (false, compute_diff(&running, &running), None),
+            None => (false, compute_diff(&running, &running), None, None),
         };
         Ok(DiffSnapshot {
             has_candidate,
             diff,
+            running_pkl,
+            candidate_pkl,
             running_artifacts,
             candidate_artifacts,
         })
+    }
+
+    pub async fn stage_pkl_path_with_source(
+        &self,
+        pkl_path: impl AsRef<Path>,
+    ) -> Result<(RouterConfig, String, ConfigDiff)> {
+        let (cfg, source) =
+            RouterConfig::load_from_pkl_with_source(pkl_path, &self.allowed_config_dir).await?;
+        let diff = self.stage_parsed(cfg.clone(), source.clone()).await?.1;
+        Ok((cfg, source, diff))
+    }
+
+    pub async fn stage_pkl_source_with_source(
+        &self,
+        pkl_source: &str,
+    ) -> Result<(RouterConfig, String, ConfigDiff)> {
+        let cfg = RouterConfig::load_from_pkl_text(pkl_source, &self.allowed_config_dir).await?;
+        let source = pkl_source.to_string();
+        let diff = self.stage_parsed(cfg.clone(), source.clone()).await?.1;
+        Ok((cfg, source, diff))
+    }
+
+    pub async fn stage_config(
+        &self,
+        cfg: RouterConfig,
+    ) -> Result<(RouterConfig, String, ConfigDiff)> {
+        cfg.validate()?;
+        let pkl_source = cfg.to_pkl();
+        let validated =
+            RouterConfig::load_from_pkl_text(&pkl_source, &self.allowed_config_dir).await?;
+        let diff = self
+            .stage_parsed(validated.clone(), pkl_source.clone())
+            .await?
+            .1;
+        Ok((validated, pkl_source, diff))
     }
 
     pub async fn stage_pkl_path(
@@ -370,9 +463,10 @@ impl CommitManager {
             timestamp_unix_ms: now_unix_ms(),
             message: message.clone(),
             confirmed: confirmed_now,
+            git_commit: None,
             summary: HistorySummary::from_config(&next),
-            config: next,
-            pkl_source: next_pkl,
+            config: next.clone(),
+            pkl_source: next_pkl.clone(),
         });
         if st.history.len() > MAX_HISTORY {
             let overflow = st.history.len() - MAX_HISTORY;
@@ -447,6 +541,16 @@ impl CommitManager {
             None
         };
 
+        drop(st);
+
+        if confirmed_now {
+            let msg = message
+                .as_deref()
+                .unwrap_or("committed configuration change");
+            self.record_git_for_revision(new_rev, msg, &next, &next_pkl)
+                .await;
+        }
+
         let _ = self.events.send(RouterEvent::Committed {
             revision: new_rev,
             message,
@@ -461,7 +565,7 @@ impl CommitManager {
     }
 
     pub async fn confirm(&self) -> Result<u64> {
-        let rev = {
+        let (rev, msg, cfg, pkl) = {
             let mut st = self.state.lock().await;
             let Some(tx) = st.confirm_tx.take() else {
                 bail!("no unconfirmed commit pending");
@@ -473,6 +577,9 @@ impl CommitManager {
             if tx.send(()).is_err() {
                 bail!("commit-confirm rollback already triggered");
             }
+            let mut commit_msg = String::from("confirmed configuration change");
+            let mut cfg_opt = None;
+            let mut pkl_opt = None;
             if let Some(entry) = st
                 .history
                 .iter_mut()
@@ -480,10 +587,21 @@ impl CommitManager {
                 .find(|h| h.revision == pending.revision)
             {
                 entry.confirmed = true;
+                if let Some(m) = &entry.message {
+                    commit_msg = m.clone();
+                }
+                cfg_opt = Some(entry.config.clone());
+                pkl_opt = Some(entry.pkl_source.clone());
             }
-            pending.revision
+            (
+                pending.revision,
+                commit_msg,
+                cfg_opt.unwrap_or_else(|| st.running.clone()),
+                pkl_opt.unwrap_or_else(|| st.running_pkl.clone()),
+            )
         };
 
+        self.record_git_for_revision(rev, &msg, &cfg, &pkl).await;
         let _ = self.events.send(RouterEvent::Confirmed { revision: rev });
         Ok(rev)
     }
@@ -524,9 +642,22 @@ impl CommitManager {
 
         self.backend.apply(&cfg).await?;
         st.running = cfg.clone();
-        st.running_pkl = pkl;
+        st.running_pkl = pkl.clone();
         st.current_revision = rev;
         drop(st);
+
+        if let Some(store) = &self.git_store {
+            if let Ok(artifacts) = self.backend.preview(&cfg) {
+                let _ = store
+                    .record_revision(
+                        rev,
+                        &format!("rollback to revision #{rev}"),
+                        &pkl,
+                        &artifacts,
+                    )
+                    .await;
+            }
+        }
 
         let _ = self.events.send(RouterEvent::RolledBack {
             revision: rev,

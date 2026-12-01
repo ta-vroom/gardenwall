@@ -32,9 +32,13 @@ export function renderOverview(state: AppState): string {
       </div>
       <div class="card-body">
         <div class="toolbar-row">
-          <button type="button" class="btn btn-primary" data-nav="studio">Open Config Studio</button>
-          <button type="button" class="btn" data-nav="blocklist">Packet Simulator</button>
+          ${
+            state.advancedMode
+              ? '<button type="button" class="btn btn-primary" data-nav="studio">Open Config Studio</button>'
+              : '<button type="button" class="btn btn-primary" data-action="toggle-changes-drawer">Pending Changes</button>'
+          }
           <button type="button" class="btn" data-nav="interfaces">Interfaces &amp; Fast Path</button>
+          <button type="button" class="btn" data-nav="blocklist">${state.advancedMode ? 'Blocklist &amp; Simulator' : 'XDP Blocklist'}</button>
           <button type="button" class="btn" data-nav="routing">Routing / BGP</button>
           <button type="button" class="btn" data-nav="firewall">Firewall &amp; SNAT</button>
           <button type="button" class="btn" data-nav="history">Commit History (${escapeHtml(status?.history_len ?? state.history?.revisions.length ?? 0)})</button>

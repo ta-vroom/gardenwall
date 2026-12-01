@@ -139,10 +139,12 @@ export interface ConfigDiff {
 export interface StageCandidateRequest {
   pkl_path?: string;
   pkl_source?: string;
+  config?: RouterConfig;
 }
 
 export interface StageCandidateResponse {
   config: RouterConfig;
+  pkl_source?: string;
   diff: ConfigDiff;
 }
 
@@ -158,6 +160,8 @@ export interface RenderedArtifacts {
 export interface DiffResponse {
   has_candidate: boolean;
   diff: ConfigDiff | null;
+  running_pkl?: string;
+  candidate_pkl?: string | null;
   running_artifacts: RenderedArtifacts;
   candidate_artifacts: RenderedArtifacts | null;
 }
@@ -211,6 +215,7 @@ export interface HistoryRevision {
   timestamp_unix_ms: number;
   message: string;
   confirmed: boolean;
+  git_commit?: string | null;
   summary: RevisionSummary;
 }
 
@@ -298,6 +303,8 @@ export interface ToastItem {
 
 export interface AppState {
   theme: 'dark' | 'light';
+  advancedMode: boolean;
+  changesDrawerOpen: boolean;
   activeTab: NavTab;
   loading: boolean;
   wsConnected: boolean;
