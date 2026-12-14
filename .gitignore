@@ -1,7 +1,25 @@
 /target
-routerd-ebpf/target
+crates/routerd-ebpf/target
 ui/dist
 .pklr-cache
 .gardenwall-state/
 *.swp
 .DS_Store
+
+# mkosi build artifacts
+.mkosi.repart.generated/
+.mkosi.stage/
+mkosi.output/
+mkosi.cache/
+mkosi.builddir/
+*.raw
+*.raw.xz
+*.raw.zst
+*.cpio
+*.cpio.xz
+*.cpio.zst
+mkosi.key
+mkosi.crt
+mkosi.passphrase
+mkosi.rootpw
+mkosi.version

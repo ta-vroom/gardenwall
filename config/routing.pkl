@@ -1,0 +1,9 @@
+import "schema.pkl"
+
+routing: schema.RoutingConfig = new {
+  asn = 65001
+  routerId = "10.10.0.1"
+  neighbors = new {
+    new { peerIp = "203.0.113.1"; remoteAsn = 64512; description = "Upstream-Transit" }
+  }
+}

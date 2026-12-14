@@ -42,7 +42,7 @@ clippy:
 
 # Type-check the eBPF kernel program (no bpf-linker required)
 check-ebpf:
-    cargo check --manifest-path routerd-ebpf/Cargo.toml --offline
+    cargo check --manifest-path crates/routerd-ebpf/Cargo.toml --offline
 
 # Run full test, Clippy, and eBPF check suite
 check: test clippy check-ebpf
@@ -55,3 +55,19 @@ build: ui-build
 clean:
     cargo clean
     rm -rf ui/dist
+
+# Build and stage routerd, Web UI, configs, and optional eBPF ELF for mkosi
+stage-image:
+    ./scripts/stage-image.sh
+
+# Build the immutable AlmaLinux 10 mkosi OS image (version defaults to 1.0.0)
+build-image version="1.0.0" *args: stage-image
+    sudo mkosi --image-version={{version}} --force build {{args}}
+
+# Inspect the resolved mkosi configuration
+mkosi-summary *args:
+    mkosi summary {{args}}
+
+# Remove mkosi staging and image build outputs
+image-clean:
+    rm -rf mkosi/.mkosi.stage mkosi/.mkosi.repart.generated mkosi/mkosi.output

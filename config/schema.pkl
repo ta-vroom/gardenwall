@@ -4,10 +4,11 @@ typealias Port = UInt16(this > 0)
 typealias IpV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"#)))
 typealias CidrV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/([0-9]|[12]\d|3[0-2])"#)))
 typealias Name = String(matches(Regex(#"[A-Za-z0-9_-]{1,32}"#)))
+typealias IfaceIdent = String(matches(Regex(#"[A-Za-z0-9_.:-]{1,32}"#)))
 
 class Interface {
-  device: String
-  vrf: String?
+  device: IfaceIdent
+  vrf: IfaceIdent?
   addresses: Listing<CidrV4>
   zone: "wan" | "lan" | "mgmt"
   /// XDP forwarding bypasses conntrack/NAT/nftables. Only enable on
@@ -21,11 +22,19 @@ class BgpPrefixEntry {
   prefix: CidrV4
   le: UInt8?
   ge: UInt8?
+  hidden prefixLen: Int = prefix.split("/")[1].toInt()
 }
 
 class BgpPrefixList {
   name: Name
-  entries: Listing<BgpPrefixEntry> = new {}
+  entries: Listing<BgpPrefixEntry>(
+    toList().map((e) -> e.seq).toSet().length == length &&
+    toList().every((e) ->
+      (e.ge == null || (e.ge >= e.prefixLen && e.ge <= 32)) &&
+      (e.le == null || (e.le >= e.prefixLen && e.le <= 32)) &&
+      (e.ge == null || e.le == null || e.ge <= e.le)
+    )
+  ) = new {}
 }
 
 class BgpRouteMapRule {
@@ -37,7 +46,7 @@ class BgpRouteMapRule {
 
 class BgpRouteMap {
   name: Name
-  rules: Listing<BgpRouteMapRule> = new {}
+  rules: Listing<BgpRouteMapRule>(toList().map((r) -> r.seq).toSet().length == length) = new {}
 }
 
 class BgpNeighbor {
@@ -51,9 +60,21 @@ class BgpNeighbor {
 class RoutingConfig {
   asn: UInt32
   routerId: IpV4
-  neighbors: Listing<BgpNeighbor> = new {}
-  prefixLists: Listing<BgpPrefixList> = new {}
-  routeMaps: Listing<BgpRouteMap> = new {}
+  hidden prefixListNames = prefixLists.toList().map((p) -> p.name).toSet()
+  hidden routeMapNames = routeMaps.toList().map((m) -> m.name).toSet()
+  neighbors: Listing<BgpNeighbor>(
+    toList().every((n) ->
+      (n.importPolicy == null || routeMapNames.contains(n.importPolicy)) &&
+      (n.exportPolicy == null || routeMapNames.contains(n.exportPolicy))
+    )
+  ) = new {}
+  prefixLists: Listing<BgpPrefixList>(
+    toList().map((p) -> p.name).toSet().length == length
+  ) = new {}
+  routeMaps: Listing<BgpRouteMap>(
+    toList().map((m) -> m.name).toSet().length == length &&
+    toList().every((m) -> m.rules.toList().every((r) -> r.matchPrefixList == null || prefixListNames.contains(r.matchPrefixList)))
+  ) = new {}
 }
 
 class FirewallRule {
@@ -66,14 +87,18 @@ class FirewallRule {
 }
 
 class NatRule {
-  outboundInterface: String   // key in `interfaces`, validated in Rust
+  outboundInterface: String   // key in `interfaces`, constrained on `snatRules`
   srcCidr: CidrV4
 }
 
-interfaces: Mapping<String, Interface>
-routing: RoutingConfig
+interfaces: Mapping<IfaceIdent, Interface>
+routing: RoutingConfig(!interfaces.isEmpty)
 xdpBlocklist: Listing<CidrV4> = new {}
-firewallRules: Listing<FirewallRule> = new {}
-snatRules: Listing<NatRule> = new {}
+firewallRules: Listing<FirewallRule>(
+  toList().every((r) -> r.dstPort == null || r.protocol == "tcp" || r.protocol == "udp")
+) = new {}
+snatRules: Listing<NatRule>(
+  toList().every((r) -> interfaces.containsKey(r.outboundInterface) && !interfaces[r.outboundInterface].fastPath)
+) = new {}
 defaultInputPolicy: "accept" | "drop" = "accept"
 defaultForwardPolicy: "accept" | "drop" = "accept"

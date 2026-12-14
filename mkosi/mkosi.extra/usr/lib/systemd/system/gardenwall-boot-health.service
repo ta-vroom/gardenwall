@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify Gardenwall control path before blessing boot
+DefaultDependencies=no
+After=network-online.target sshd.socket systemd-networkd.service gardenwall-routerd.service
+Wants=network-online.target
+Before=boot-complete.target
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=120s
+ExecStart=/usr/libexec/gardenwall-boot-health
+
+[Install]
+RequiredBy=boot-complete.target
+WantedBy=multi-user.target

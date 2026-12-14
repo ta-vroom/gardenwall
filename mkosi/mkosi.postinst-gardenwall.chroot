@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ ! -x /usr/bin/routerd ]; then
+    echo "ERROR: /usr/bin/routerd is missing; run 'just stage-image' or 'just build-image' first" >&2
+    exit 1
+fi
+if [ ! -f /usr/share/gardenwall/ui/index.html ]; then
+    echo "ERROR: /usr/share/gardenwall/ui/index.html is missing; run 'just stage-image' or 'just build-image' first" >&2
+    exit 1
+fi
+
+(
+    cd /usr/share/selinux/gardenwall
+    checkmodule -M -m -o gardenwall_state.mod gardenwall_state.te
+    semodule_package -o gardenwall_state.pp -m gardenwall_state.mod -f gardenwall_state.fc
+    semodule -n -i gardenwall_state.pp
+    rm -f gardenwall_state.mod
+)
+
+if ! grep -Eq '^[[:space:]]*/var/home[[:space:]]+/home([[:space:]]|$)' \
+    /etc/selinux/targeted/contexts/files/file_contexts.subs_dist \
+    /etc/selinux/targeted/contexts/files/file_contexts.subs 2>/dev/null; then
+    semanage fcontext -N -a -e /home /var/home
+fi
+
+semanage port -N -a -t ssh_port_t -p tcp 2222 || semanage port -N -m -t ssh_port_t -p tcp 2222
+
+if [ -f /etc/ssh/sshd_config ]; then
+    sed -i -E 's|^([[:space:]]*HostKey[[:space:]]+/etc/ssh/ssh_host_)|#\1|' /etc/ssh/sshd_config
+fi
+
+mkdir -p /etc/systemd/system
+ln -sf /dev/null /etc/systemd/system/sshd-keygen.target
+ln -sf /dev/null /etc/systemd/system/systemd-machine-id-commit.service
+
+(
+    . /usr/lib/os-release
+    cat >/usr/lib/os-release <<EOF
+NAME="Gardenwall"
+ID="$ID"
+ID_LIKE="$ID_LIKE"
+PRETTY_NAME="Gardenwall (AlmaLinux 10)"
+VERSION="$VERSION"
+VERSION_ID="$VERSION_ID"
+DEFAULT_HOSTNAME="gardenwall"
+EOF
+
+    cat >/usr/lib/issue <<EOF
+Gardenwall (AlmaLinux 10) $VERSION
+Kernel \r on an \m (\l)
+
+EOF
+)

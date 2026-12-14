@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+CONFIG_DIR="/var/lib/gardenwall/config"
+HISTORY_DIR="/var/lib/gardenwall/history"
+FACTORY_CONFIG_DIR="/usr/share/gardenwall/config"
+ENV_FILE="/var/lib/gardenwall/routerd.env"
+
+mkdir -p "$CONFIG_DIR" "$HISTORY_DIR"
+
+if [ ! -f "$CONFIG_DIR/router.pkl" ] && [ -d "$FACTORY_CONFIG_DIR" ]; then
+    cp -a "$FACTORY_CONFIG_DIR"/*.pkl "$CONFIG_DIR"/
+    chmod 0644 "$CONFIG_DIR"/*.pkl
+fi
+
+if [ -r "$ENV_FILE" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$ENV_FILE"
+    set +a
+fi
+
+args=(
+    serve
+    --config "$CONFIG_DIR/router.pkl"
+    --config-dir "$CONFIG_DIR"
+    --ui-dir /usr/share/gardenwall/ui
+    --ebpf-obj /usr/lib/gardenwall/routerd-ebpf
+    --bpf-pin-path /sys/fs/bpf/gardenwall
+    --frr-dir /etc/frr
+    --git-state-dir "$HISTORY_DIR"
+)
+
+if [ -n "${ROUTERD_UNIX_SOCKET:-}" ]; then
+    args+=(--unix-socket "$ROUTERD_UNIX_SOCKET")
+else
+    args+=(--bind "${ROUTERD_BIND:-127.0.0.1:8080}")
+fi
+
+if [ "${ROUTERD_MOCK:-0}" = "1" ]; then
+    args+=(--mock)
+fi
+
+if [ -n "${ROUTERD_EXTRA_ARGS:-}" ]; then
+    # shellcheck disable=SC2206
+    extra=( $ROUTERD_EXTRA_ARGS )
+    args+=("${extra[@]}")
+fi
+
+exec /usr/bin/routerd "${args[@]}"

@@ -1,4 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["routerd-common", "routerd"]
-exclude = ["routerd-ebpf"]
+members = [
+    "crates/routerd-common",
+    "crates/routerd",
+]
+exclude = ["crates/routerd-ebpf"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

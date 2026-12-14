@@ -1,0 +1,1 @@
+# Add SSH public keys for LUKS unlock here, or provide /efi/unlock/authorized_keys on the ESP.

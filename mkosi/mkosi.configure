@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import sys
+
+config = json.load(sys.stdin)
+env = config.get("Environment") or {}
+root_mib = int(env.get("ROOT_SLOT_SIZE_MIB", "2048"))
+verity_mib = max(16, (root_mib + 63) // 64)
+
+mkosi_dir = pathlib.Path(__file__).resolve().parent
+gen_dir = mkosi_dir / ".mkosi.repart.generated"
+gen_dir.mkdir(parents=True, exist_ok=True)
+verity_conf = gen_dir / "11-root-verity.conf"
+verity_conf.write_text(
+    "[Partition]\n"
+    "Type=root-verity\n"
+    "ReadOnly=yes\n"
+    "Label=%M_%A_verity\n"
+    "SplitName=%t.%U\n"
+    "Verity=hash\n"
+    "VerityMatchKey=root\n"
+    "Minimize=best\n"
+    f"PaddingMinBytes={verity_mib}M\n"
+)
+os.chmod(verity_conf, 0o644)
+
+gen_dir_str = str(gen_dir)
+repart_dirs = list(config.get("RepartDirectories") or [])
+if gen_dir_str not in repart_dirs:
+    repart_dirs.insert(0, gen_dir_str)
+config["RepartDirectories"] = repart_dirs
+
+stage_dir = mkosi_dir / ".mkosi.stage"
+if stage_dir.is_dir():
+    extra_trees = list(config.get("ExtraTrees") or [])
+    stage_str = str(stage_dir)
+    if not any(
+        (item.get("Source") == stage_str if isinstance(item, dict) else item == stage_str)
+        for item in extra_trees
+    ):
+        extra_trees.append({"Source": stage_str, "Target": None})
+    config["ExtraTrees"] = extra_trees
+
+json.dump(config, sys.stdout)

@@ -1,0 +1,8 @@
+enable gardenwall-ssh-hostkeys.service
+enable gardenwall-boot-health.service
+enable gardenwall-routerd.service
+enable frr.service
+disable firewalld.service
+disable nftables.service
+disable sshd-keygen.service
+disable sshd-keygen.target

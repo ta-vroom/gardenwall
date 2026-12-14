@@ -1,0 +1,18 @@
+[Unit]
+Description=Gardenwall routerd control plane
+After=network-pre.target local-fs.target frr.service sys-fs-bpf.mount
+Wants=frr.service sys-fs-bpf.mount
+Before=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/gardenwall-routerd-launch
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=gardenwall
+RuntimeDirectoryMode=0750
+StateDirectory=gardenwall
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
