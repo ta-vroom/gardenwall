@@ -647,7 +647,10 @@ export class AppStore {
       await this.api.stageCandidate({ config });
       this.setState({ editorDirty: false, studioBusy: false, studioError: null });
       await this.refreshAll();
-      this.addToast('success', successTitle, 'Review pending changes to apply & commit.');
+      const detail = this.state.advancedMode
+        ? 'Review pending changes to apply & commit.'
+        : 'Click "Apply Changes" in the banner above to make it live.';
+      this.addToast('success', successTitle, detail);
       return true;
     } catch (err) {
       const msg = this.handleError(err, 'Stage configuration');
@@ -711,6 +714,32 @@ export class AppStore {
       const msg = this.handleError(err, 'Commit');
       this.setState({ studioBusy: false, studioError: msg });
       this.addToast('error', 'Commit failed', msg);
+      return false;
+    }
+  }
+
+  async applyChangesImmediate(): Promise<boolean> {
+    this.setState({ studioBusy: true, studioError: null });
+    try {
+      const res = await this.api.commit({});
+      this.setState({
+        studioBusy: false,
+        studioError: null,
+        commitMessage: '',
+        editorDirty: false,
+        changesDrawerOpen: false,
+      });
+      await this.refreshAll();
+      this.addToast(
+        'success',
+        `Changes applied (revision #${res.revision})`,
+        'Pending changes are now live. Use History to rollback if needed.',
+      );
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'Apply changes');
+      this.setState({ studioBusy: false, studioError: msg });
+      this.addToast('error', 'Apply failed', msg);
       return false;
     }
   }

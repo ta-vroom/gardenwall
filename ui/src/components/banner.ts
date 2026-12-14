@@ -1,3 +1,4 @@
+import { countPendingChanges } from '../state.js';
 import type { AppState } from '../types.js';
 import { escapeHtml, formatCountdown } from '../utils.js';
 
@@ -21,6 +22,36 @@ export function renderUiUpdateBanner(state: AppState): string {
         </button>
         <button type="button" class="btn btn-sm" data-action="dismiss-ui-update" aria-label="Dismiss UI update banner">
           Dismiss
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+export function renderApplyBanner(state: AppState): string {
+  if (state.advancedMode || !state.status?.has_candidate || state.status?.pending_confirm) {
+    return '';
+  }
+
+  const pendingCount = countPendingChanges(state.diff?.diff ?? null);
+
+  return `
+    <div class="apply-banner" role="status" aria-live="polite">
+      <div class="apply-banner-info">
+        <span class="badge badge-wan">UNAPPLIED CHANGES</span>
+        <span>
+          <strong>${escapeHtml(pendingCount)}</strong> saved ${pendingCount === 1 ? 'change' : 'changes'} pending — click <strong>Apply Changes</strong> to make ${pendingCount === 1 ? 'it' : 'them'} live.
+        </span>
+      </div>
+      <div class="apply-banner-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="easy-apply" ${state.studioBusy ? 'disabled' : ''}>
+          ${state.studioBusy ? 'Applying…' : 'Apply Changes'}
+        </button>
+        <button type="button" class="btn btn-sm" data-action="toggle-changes-drawer">
+          View Diff
+        </button>
+        <button type="button" class="btn btn-danger btn-sm" data-action="discard-candidate" ${state.studioBusy ? 'disabled' : ''}>
+          Discard
         </button>
       </div>
     </div>

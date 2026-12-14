@@ -1,5 +1,6 @@
 import { GardenwallApiClient } from './api.js';
 import {
+  renderApplyBanner,
   renderAuthModal,
   renderConfirmBanner,
   renderToastStack,
@@ -220,8 +221,13 @@ export function renderAppHtml(state: AppState): string {
               type="button"
               class="btn btn-sm ${state.advancedMode ? 'btn-primary' : ''}"
               data-action="toggle-advanced-mode"
+              title="${
+                state.advancedMode
+                  ? 'Expert mode (Juniper-style commit-confirm &amp; Config Studio). Click to switch to Easy mode.'
+                  : 'Easy mode (OPNsense-style Apply banner). Click to switch to Expert mode.'
+              }"
             >
-              ${state.advancedMode ? 'Advanced: ON' : 'Advanced'}
+              ${state.advancedMode ? 'Mode: Expert' : 'Mode: Easy'}
             </button>
             <button type="button" class="btn btn-sm" data-action="open-auth">
               ${
@@ -241,6 +247,7 @@ export function renderAppHtml(state: AppState): string {
 
         ${renderUiUpdateBanner(state)}
         ${renderConfirmBanner(state)}
+        ${renderApplyBanner(state)}
 
         <main class="content-area">
           ${
@@ -576,6 +583,9 @@ export function mountApp(root: HTMLElement): () => void {
         break;
       case 'commit-candidate':
         void store.commitCandidate();
+        break;
+      case 'easy-apply':
+        void store.applyChangesImmediate();
         break;
       case 'confirm-commit':
         void store.confirmCommit();

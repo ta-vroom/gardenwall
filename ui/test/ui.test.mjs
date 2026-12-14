@@ -642,12 +642,17 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     store.setActiveTab('blocklist');
     assert.doesNotMatch(renderAppHtml(store.getState()), /Interactive Packet Simulator/);
 
-    // Structured UI form staging + Pending Changes drawer Git diff
+    // Structured UI form staging + Easy Apply banner + Pending Changes drawer Git diff
     const nextCfg = structuredClone(st.running.config);
     nextCfg.xdpBlocklist.push('203.0.113.0/24');
     const okStructured = await store.stageConfig(nextCfg, 'Staged CIDR');
     assert.equal(okStructured, true);
     assert.equal(countPendingChanges(store.getState().diff?.diff ?? null), 1);
+    const easyStagedHtml = renderAppHtml(store.getState());
+    assert.match(easyStagedHtml, /Mode: Easy/);
+    assert.match(easyStagedHtml, /apply-banner/);
+    assert.match(easyStagedHtml, /UNAPPLIED CHANGES/);
+    assert.match(easyStagedHtml, /data-action="easy-apply"/);
     store.setChangesDrawerOpen(true);
     const drawerHtml = renderAppHtml(store.getState());
     assert.match(drawerHtml, /Changes \(1\)/);
@@ -655,10 +660,18 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     assert.match(drawerHtml, /\+ \/\/ structured update/);
     store.setChangesDrawerOpen(false);
 
-    // Toggle Advanced Mode ON -> reveals Config Studio & Packet Simulator
+    // Toggle Expert (Advanced) Mode ON -> reveals Config Studio & Packet Simulator, hides Easy Apply banner
     store.setAdvancedMode(true);
-    assert.match(renderAppHtml(store.getState()), /data-nav="studio"/);
-    assert.match(renderAppHtml(store.getState()), /Interactive Packet Simulator/);
+    const expertHtml = renderAppHtml(store.getState());
+    assert.match(expertHtml, /Mode: Expert/);
+    assert.doesNotMatch(expertHtml, /class="apply-banner"/);
+    assert.match(expertHtml, /data-nav="studio"/);
+    assert.match(expertHtml, /Interactive Packet Simulator/);
+
+    // Toggling back to Easy Mode keeps the staged candidate and shows the Apply banner again
+    store.setAdvancedMode(false);
+    assert.match(renderAppHtml(store.getState()), /class="apply-banner"/);
+    store.setAdvancedMode(true);
 
     // Stage invalid -> inline studioError
     const failStage = await store.stageCandidate('INVALID');
@@ -948,6 +961,49 @@ test('Dynamic plugin loader handles valid plugins, cache-busting, and invalid mo
     // extensions_refreshed WS event re-syncs system status and plugins
     await store.handleWsEvent({ type: 'extensions_refreshed', extensions_count: 2 });
     assert.ok(store.getState().loadedPlugins.example);
+
+    store.destroy();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Easy mode Apply banner stages changes and applies immediately without commit-confirm', async () => {
+  const srv = await startMockServer({ requireAuth: false });
+  try {
+    const { GardenwallApiClient } = await import('../dist/src/api.js');
+    const { AppStore } = await import('../dist/src/state.js');
+    const { renderAppHtml } = await import('../dist/src/main.js');
+
+    const api = new GardenwallApiClient({ baseUrl: srv.baseUrl, storage: createMemoryStorage() });
+    const store = new AppStore(api);
+    await store.refreshAll();
+
+    assert.equal(store.getState().advancedMode, false);
+    assert.doesNotMatch(renderAppHtml(store.getState()), /class="apply-banner"/);
+
+    // Stage a config edit in Easy mode
+    const nextCfg = structuredClone(store.getState().running.config);
+    nextCfg.xdpBlocklist.push('203.0.113.0/24');
+    const staged = await store.stageConfig(nextCfg, 'Added blocklist CIDR');
+    assert.equal(staged, true);
+
+    const pendingHtml = renderAppHtml(store.getState());
+    assert.match(pendingHtml, /class="apply-banner"/);
+    assert.match(pendingHtml, /1<\/strong> saved change pending/);
+    assert.match(pendingHtml, /data-action="easy-apply"/);
+    assert.match(pendingHtml, /data-action="discard-candidate"/);
+
+    // Apply immediately -> commits without pending_confirm, advances revision, clears banner
+    const applied = await store.applyChangesImmediate();
+    assert.equal(applied, true);
+
+    const after = store.getState();
+    assert.equal(after.status.revision, 2);
+    assert.equal(after.status.has_candidate, false);
+    assert.equal(after.status.pending_confirm, null);
+    assert.doesNotMatch(renderAppHtml(after), /class="apply-banner"/);
+    assert.ok(after.toasts.some((t) => t.level === 'success' && /Changes applied \(revision #2\)/.test(t.title)));
 
     store.destroy();
   } finally {

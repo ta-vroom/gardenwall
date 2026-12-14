@@ -390,6 +390,35 @@ body {
   gap: 8px;
 }
 
+.apply-banner {
+  position: sticky;
+  top: 0;
+  z-index: 29;
+  background: var(--warn-banner-bg);
+  border-bottom: 1px solid var(--warn-banner-border);
+  backdrop-filter: blur(8px);
+  padding: 10px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.apply-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.apply-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .content-area {
   padding: 22px 24px 36px;
   display: flex;
