@@ -1,5 +1,10 @@
 import { GardenwallApiClient } from './api.js';
-import { renderAuthModal, renderConfirmBanner, renderToastStack } from './components/banner.js';
+import {
+  renderAuthModal,
+  renderConfirmBanner,
+  renderToastStack,
+  renderUiUpdateBanner,
+} from './components/banner.js';
 import { renderBlocklist } from './components/blocklist.js';
 import { renderChangesDrawer } from './components/changes_drawer.js';
 import { renderFirewall } from './components/firewall.js';
@@ -9,6 +14,8 @@ import { renderOverview } from './components/overview.js';
 import { renderRouting } from './components/routing.js';
 import { copyElementText, modeBadge } from './components/shared.js';
 import { renderStudio } from './components/studio.js';
+import { renderSystem } from './components/system.js';
+import { createPluginContext } from './plugins.js';
 import { AppStore, countPendingChanges, getWorkingConfig } from './state.js';
 import type { Action, AppState, Chain, NavTab, Proto, RouterConfig, Zone } from './types.js';
 import { escapeHtml, formatCountdown } from './utils.js';
@@ -65,7 +72,41 @@ const NAV_ITEMS: NavItemDef[] = [
     label: 'History',
     count: (s) => s.history?.revisions.length ?? s.status?.history_len ?? null,
   },
+  {
+    id: 'system',
+    label: 'System & Updates',
+    count: (s) => {
+      const available = (s.systemUpdates?.components ?? []).filter((c) => c.update_available).length;
+      return available > 0 ? available : null;
+    },
+  },
 ];
+
+function buildVisibleNav(state: AppState): NavItemDef[] {
+  const base = NAV_ITEMS.filter((item) => !item.advancedOnly || state.advancedMode);
+  const seen = new Set<string>();
+  const pluginItems: NavItemDef[] = [];
+
+  for (const manifest of state.plugins) {
+    const loaded = state.loadedPlugins[manifest.id];
+    if (!loaded) continue;
+    seen.add(manifest.id);
+    pluginItems.push({
+      id: `plugin:${loaded.manifest.id}`,
+      label: loaded.manifest.nav_label || loaded.manifest.name,
+    });
+  }
+
+  for (const [id, loaded] of Object.entries(state.loadedPlugins)) {
+    if (seen.has(id)) continue;
+    pluginItems.push({
+      id: `plugin:${loaded.manifest.id}`,
+      label: loaded.manifest.nav_label || loaded.manifest.name,
+    });
+  }
+
+  return [...base, ...pluginItems];
+}
 
 function navLabel(item: NavItemDef, state: AppState): string {
   return typeof item.label === 'function' ? item.label(state) : item.label;
@@ -93,11 +134,29 @@ function renderActiveView(state: AppState): string {
       return renderStudio(state);
     case 'history':
       return renderHistory(state);
+    case 'system':
+      return renderSystem(state);
+    default: {
+      if (state.activeTab.startsWith('plugin:')) {
+        const pluginId = state.activeTab.slice('plugin:'.length);
+        const loaded = state.loadedPlugins[pluginId];
+        if (loaded) {
+          try {
+            const ctx = createPluginContext(loaded.manifest, state);
+            return `<div class="plugin-view" data-plugin-id="${escapeHtml(pluginId)}">${loaded.render(ctx)}</div>`;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            return `<div class="notice notice-error">Plugin &quot;${escapeHtml(loaded.manifest.name)}&quot; failed to render: ${escapeHtml(msg)}</div>`;
+          }
+        }
+      }
+      return renderOverview(state);
+    }
   }
 }
 
 export function renderAppHtml(state: AppState): string {
-  const visibleNav = NAV_ITEMS.filter((item) => !item.advancedOnly || state.advancedMode);
+  const visibleNav = buildVisibleNav(state);
   const activeMeta = visibleNav.find((n) => n.id === state.activeTab) ?? visibleNav[0];
   const authRequired = Boolean(state.health?.auth_required || state.status?.auth_required);
   const hasCandidate = Boolean(state.status?.has_candidate);
@@ -180,6 +239,7 @@ export function renderAppHtml(state: AppState): string {
           </div>
         </header>
 
+        ${renderUiUpdateBanner(state)}
         ${renderConfirmBanner(state)}
 
         <main class="content-area">
@@ -264,7 +324,13 @@ export function mountApp(root: HTMLElement): () => void {
       prevSnapshot.authModalOpen === state.authModalOpen &&
       prevSnapshot.changesDrawerOpen === state.changesDrawerOpen &&
       prevSnapshot.advancedMode === state.advancedMode &&
-      prevSnapshot.studioBusy === state.studioBusy;
+      prevSnapshot.studioBusy === state.studioBusy &&
+      prevSnapshot.systemStatus === state.systemStatus &&
+      prevSnapshot.systemUpdates === state.systemUpdates &&
+      prevSnapshot.plugins === state.plugins &&
+      prevSnapshot.loadedPlugins === state.loadedPlugins &&
+      prevSnapshot.updateBusy === state.updateBusy &&
+      prevSnapshot.uiUpdateAvailable === state.uiUpdateAvailable;
 
     if (timerOnlyChanged) {
       const pill = root.querySelector('[data-confirm-timer="true"]');
@@ -395,6 +461,69 @@ export function mountApp(root: HTMLElement): () => void {
       return;
     }
 
+    const applyUpdateEl = target.closest<HTMLElement>('[data-apply-update]');
+    if (applyUpdateEl) {
+      const component = applyUpdateEl.dataset.applyUpdate;
+      const version = applyUpdateEl.dataset.updateVersion || undefined;
+      if (component) {
+        void store.applyUpdate(component, version);
+      }
+      return;
+    }
+
+    const enableExtEl = target.closest<HTMLElement>('[data-enable-ext]');
+    if (enableExtEl) {
+      const name = enableExtEl.dataset.enableExt;
+      if (name) {
+        void store.toggleExtension(name, true);
+      }
+      return;
+    }
+
+    const disableExtEl = target.closest<HTMLElement>('[data-disable-ext]');
+    if (disableExtEl) {
+      const name = disableExtEl.dataset.disableExt;
+      if (name) {
+        void store.toggleExtension(name, false);
+      }
+      return;
+    }
+
+    const rollbackExtEl = target.closest<HTMLElement>('[data-rollback-ext]');
+    if (rollbackExtEl) {
+      const name = rollbackExtEl.dataset.rollbackExt;
+      if (name) {
+        void store.rollbackExtension(name);
+      }
+      return;
+    }
+
+    const pluginActionEl = target.closest<HTMLElement>('[data-plugin-action]');
+    if (pluginActionEl) {
+      const currentState = store.getState();
+      if (currentState.activeTab.startsWith('plugin:')) {
+        const pluginId = currentState.activeTab.slice('plugin:'.length);
+        const loaded = currentState.loadedPlugins[pluginId];
+        const pluginAction = pluginActionEl.dataset.pluginAction ?? '';
+        if (loaded?.onAction) {
+          const ctx = createPluginContext(loaded.manifest, currentState, {
+            notify: (level, title, detail) => store.addToast(level, title, detail),
+            refresh: () => store.refreshAll(),
+          });
+          try {
+            void Promise.resolve(loaded.onAction(ctx, pluginAction, pluginActionEl)).catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              store.addToast('error', `Plugin action failed (${loaded.manifest.name})`, msg);
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            store.addToast('error', `Plugin action failed (${loaded.manifest.name})`, msg);
+          }
+        }
+      }
+      return;
+    }
+
     const actionEl = target.closest<HTMLElement>('[data-action]');
     if (!actionEl) return;
     const action = actionEl.dataset.action;
@@ -453,6 +582,20 @@ export function mountApp(root: HTMLElement): () => void {
         break;
       case 'rollback-now':
         void store.rollback();
+        break;
+      case 'check-updates':
+        void store.checkForUpdates();
+        break;
+      case 'reboot-system':
+        void store.rebootSystem(actionEl.dataset.force === 'true');
+        break;
+      case 'reload-ui':
+        if (typeof window !== 'undefined' && window.location) {
+          window.location.reload();
+        }
+        break;
+      case 'dismiss-ui-update':
+        store.dismissUiUpdateBanner();
         break;
     }
   });

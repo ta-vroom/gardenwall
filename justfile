@@ -61,13 +61,19 @@ stage-image:
     ./scripts/stage-image.sh
 
 # Build the immutable AlmaLinux 10 mkosi OS image (version defaults to 1.0.0)
-build-image version="1.0.0" *args: stage-image
-    sudo mkosi --image-version={{version}} --force build {{args}}
+build-image version="1.0.0" *args:
+    GARDENWALL_IMAGE_VERSION={{version}} ./scripts/stage-image.sh
+    sudo mkosi -C image --image-version={{version}} --force build {{args}}
+
+# Build a signed systemd-sysext image from image/mkosi.images/<name>
+build-sysext name="sysext-ui" version="1.0.0" *args:
+    GARDENWALL_IMAGE_VERSION={{version}} ./scripts/stage-image.sh
+    sudo mkosi -C image/mkosi.images/{{name}} --distribution=alma --release=10 --output-directory=../../mkosi.output --image-version={{version}} --force build {{args}}
 
 # Inspect the resolved mkosi configuration
 mkosi-summary *args:
-    mkosi summary {{args}}
+    mkosi -C image summary {{args}}
 
 # Remove mkosi staging and image build outputs
 image-clean:
-    rm -rf mkosi/.mkosi.stage mkosi/.mkosi.repart.generated mkosi/mkosi.output
+    rm -rf image/.mkosi.stage image/.mkosi.repart.generated image/mkosi.output

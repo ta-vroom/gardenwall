@@ -1,11 +1,13 @@
 use crate::{
-    commit::{
-        CommitManager, HistoryEntryInfo, PendingConfirmInfo, RouterEvent,
-    },
+    commit::{CommitManager, HistoryEntryInfo, PendingConfirmInfo, RouterEvent},
     config::ConfigDiff,
     types::{
         ApplyReport, DataplaneMode, DataplaneTelemetry, PacketSimRequest, PacketSimResult,
         RenderedArtifacts, RouterConfig,
+    },
+    updates::{
+        ApplyStartError, MockUpdateBackend, PluginsResponse, RebootError, RebootResponse,
+        SystemStatusResponse, SystemUpdatesResponse, UpdateBackend, UpdateJobStatus, UpdateManager,
     },
 };
 use anyhow::Context;
@@ -13,7 +15,7 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Request, State,
+        Path as ApiPath, Request, State,
     },
     http::{header, StatusCode},
     middleware::{self, Next},
@@ -32,6 +34,7 @@ use tower_http::{
 #[derive(Clone)]
 pub struct AppState {
     pub commit: Arc<CommitManager>,
+    pub updates: Arc<UpdateManager>,
     pub auth_token: Option<String>,
 }
 
@@ -386,6 +389,147 @@ async fn post_simulate_packet(
     Ok(Json(res))
 }
 
+async fn get_system_status(
+    State(state): State<AppState>,
+) -> Result<Json<SystemStatusResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let status = state
+        .updates
+        .status()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(status))
+}
+
+async fn get_system_updates(State(state): State<AppState>) -> Json<SystemUpdatesResponse> {
+    Json(state.updates.updates().await)
+}
+
+async fn post_system_updates_check(
+    State(state): State<AppState>,
+) -> Result<Json<SystemUpdatesResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let updates = state
+        .updates
+        .check_updates()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(updates))
+}
+
+#[derive(Debug, Deserialize)]
+struct ApplyUpdateRequest {
+    component: String,
+    version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplyUpdateResponse {
+    job: UpdateJobStatus,
+}
+
+async fn post_system_updates_apply(
+    State(state): State<AppState>,
+    Json(req): Json<ApplyUpdateRequest>,
+) -> Result<(StatusCode, Json<ApplyUpdateResponse>), (StatusCode, Json<ErrorResponse>)> {
+    match state.updates.start_apply(req.component, req.version).await {
+        Ok(job) => Ok((StatusCode::ACCEPTED, Json(ApplyUpdateResponse { job }))),
+        Err(ApplyStartError::BadRequest(msg)) => Err(err_resp(StatusCode::BAD_REQUEST, msg)),
+        Err(ApplyStartError::NotFound(msg)) => Err(err_resp(StatusCode::NOT_FOUND, msg)),
+        Err(ApplyStartError::Conflict(msg)) => Err(err_resp(StatusCode::CONFLICT, msg)),
+        Err(ApplyStartError::Internal(msg)) => {
+            Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg))
+        }
+    }
+}
+
+fn map_extension_err(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    let msg = format!("{err:#}");
+    let status = if msg.contains("unknown extension") {
+        StatusCode::NOT_FOUND
+    } else if msg.contains("invalid extension") || msg.contains("no previous version") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    err_resp(status, msg)
+}
+
+async fn post_extension_enable(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Json<SystemStatusResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let status = state
+        .updates
+        .enable_extension(&name)
+        .await
+        .map_err(map_extension_err)?;
+    Ok(Json(status))
+}
+
+async fn post_extension_disable(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Json<SystemStatusResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let status = state
+        .updates
+        .disable_extension(&name)
+        .await
+        .map_err(map_extension_err)?;
+    Ok(Json(status))
+}
+
+async fn post_extension_rollback(
+    State(state): State<AppState>,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Json<SystemStatusResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let status = state
+        .updates
+        .rollback_extension(&name)
+        .await
+        .map_err(map_extension_err)?;
+    Ok(Json(status))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RebootRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn post_system_reboot(
+    State(state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<RebootResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let req: RebootRequest = parse_optional_json(&body)?;
+    match state.updates.reboot(req.force).await {
+        Ok(resp) => Ok(Json(resp)),
+        Err(RebootError::PendingConfirm) => Err(err_resp(
+            StatusCode::CONFLICT,
+            "cannot reboot while commit-confirm is pending; confirm or pass force=true",
+        )),
+        Err(RebootError::Internal(msg)) => Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+    }
+}
+
+async fn get_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<PluginsResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let plugins = state
+        .updates
+        .plugins()
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
+    Ok(Json(plugins))
+}
+
+async fn add_no_cache_header(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    resp
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
@@ -429,20 +573,54 @@ async fn handle_ws(mut socket: WebSocket, state: AppState) {
     }
 }
 
-/// Build the Axum `Router` with REST endpoints, WebSocket events, optional Bearer auth,
-/// and optional static UI directory serving.
+/// Build the Axum `Router` with a default `MockUpdateBackend` for tests and standalone usage.
 pub fn build_router(
     commit: Arc<CommitManager>,
     auth_token: Option<String>,
     ui_dir: Option<PathBuf>,
 ) -> Router {
-    let state = AppState { commit, auth_token };
+    let updates = Arc::new(UpdateManager::new(
+        Arc::new(MockUpdateBackend::new()) as Arc<dyn UpdateBackend>,
+        Arc::clone(&commit),
+    ));
+    build_router_with_updates(commit, updates, auth_token, ui_dir)
+}
+
+/// Build the Axum `Router` with REST endpoints, WebSocket events, system/update management,
+/// optional Bearer auth, and optional static UI/plugin serving.
+pub fn build_router_with_updates(
+    commit: Arc<CommitManager>,
+    updates: Arc<UpdateManager>,
+    auth_token: Option<String>,
+    ui_dir: Option<PathBuf>,
+) -> Router {
+    let plugins_dir = updates.backend().plugins_dir().map(Path::to_path_buf);
+    let state = AppState {
+        commit,
+        updates,
+        auth_token,
+    };
 
     let protected = Router::new()
         .route("/api/v1/candidate", post(post_candidate).delete(delete_candidate))
         .route("/api/v1/commit", post(post_commit))
         .route("/api/v1/confirm", post(post_confirm))
         .route("/api/v1/rollback", post(post_rollback))
+        .route("/api/v1/system/updates/check", post(post_system_updates_check))
+        .route("/api/v1/system/updates/apply", post(post_system_updates_apply))
+        .route(
+            "/api/v1/system/extensions/{name}/enable",
+            post(post_extension_enable),
+        )
+        .route(
+            "/api/v1/system/extensions/{name}/disable",
+            post(post_extension_disable),
+        )
+        .route(
+            "/api/v1/system/extensions/{name}/rollback",
+            post(post_extension_rollback),
+        )
+        .route("/api/v1/system/reboot", post(post_system_reboot))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     let public = Router::new()
@@ -454,6 +632,9 @@ pub fn build_router(
         .route("/api/v1/history", get(get_history))
         .route("/api/v1/telemetry", get(get_telemetry))
         .route("/api/v1/simulate/packet", post(post_simulate_packet))
+        .route("/api/v1/system/status", get(get_system_status))
+        .route("/api/v1/system/updates", get(get_system_updates))
+        .route("/api/v1/plugins", get(get_plugins))
         .route("/api/v1/ws", get(ws_handler));
 
     let mut app = Router::new()
@@ -463,11 +644,23 @@ pub fn build_router(
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 
+    if let Some(p_dir) = plugins_dir {
+        if p_dir.is_dir() {
+            let plugins_svc = Router::new()
+                .fallback_service(ServeDir::new(&p_dir))
+                .layer(middleware::from_fn(add_no_cache_header));
+            app = app.nest_service("/plugins", plugins_svc);
+        }
+    }
+
     if let Some(dir) = ui_dir {
         if dir.is_dir() {
             let index = dir.join("index.html");
             let serve_dir = ServeDir::new(&dir).fallback(ServeFile::new(index));
-            app = app.fallback_service(serve_dir);
+            let ui_svc = Router::new()
+                .fallback_service(serve_dir)
+                .layer(middleware::from_fn(add_no_cache_header));
+            app = app.fallback_service(ui_svc);
         } else {
             tracing::warn!(
                 ui_dir = %dir.display(),
@@ -787,11 +980,302 @@ xdpBlocklist = new { "198.51.100.0/24" }
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             std::str::from_utf8(&bytes).unwrap(),
             "<html>gardenwall-ui</html>"
         );
+    }
+
+    #[tokio::test]
+    async fn system_updates_plugins_auth_and_reboot_pending_confirm() {
+        let (mgr, _backend) = make_commit_manager();
+        let mock_updates = Arc::new(MockUpdateBackend::new());
+        let updates = Arc::new(UpdateManager::new(
+            Arc::clone(&mock_updates) as Arc<dyn UpdateBackend>,
+            Arc::clone(&mgr),
+        ));
+        let app = build_router_with_updates(mgr, updates, Some("sys-tok".into()), None);
+
+        // Public GET endpoints
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/system/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["mode"], "mock");
+        assert_eq!(body["slot"]["active_slot"], "A");
+        assert_eq!(body["extensions"].as_array().unwrap().len(), 3);
+
+        let resp = app
+            .clone()
+            .oneshot(Request::get("/api/v1/plugins").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["plugins"][0]["id"], "wireguard");
+
+        // Protected endpoints require Bearer auth
+        for (method, uri, json_body) in [
+            (Method::POST, "/api/v1/system/updates/check", None),
+            (
+                Method::POST,
+                "/api/v1/system/updates/apply",
+                Some(r#"{"component":"gardenwall-ui"}"#),
+            ),
+            (
+                Method::POST,
+                "/api/v1/system/extensions/gardenwall-ui/disable",
+                None,
+            ),
+            (
+                Method::POST,
+                "/api/v1/system/extensions/gardenwall-plugin-wireguard/rollback",
+                None,
+            ),
+            (Method::POST, "/api/v1/system/reboot", None),
+        ] {
+            let mut req = Request::builder().method(method).uri(uri);
+            let body = match json_body {
+                Some(b) => {
+                    req = req.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(b)
+                }
+                None => Body::empty(),
+            };
+            let resp = app.clone().oneshot(req.body(body).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "uri={uri}");
+        }
+
+        // Check updates with auth
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/updates/check")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["checked_at_unix_ms"].is_u64());
+        assert_eq!(body["components"][0]["component"], "host");
+
+        // GET /system/updates reflects cached check
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/system/updates")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["checked_at_unix_ms"].is_u64());
+
+        // Invalid component -> 404
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/updates/apply")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"component":"nonexistent"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Valid apply -> 202 and single-flight 409 on concurrent apply
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/updates/apply")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"component":"gardenwall-ui"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["job"]["component"], "gardenwall-ui");
+
+        let resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/updates/apply")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"component":"host"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::CONFLICT);
+
+        // Wait for job completion
+        for _ in 0..50 {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get("/api/v1/system/updates")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (_, b) = read_json(r).await;
+            if b["active_job"]["state"] == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Extension enable/disable/rollback
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/extensions/confext-sysctl/enable")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        let sysctl = body["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "confext-sysctl")
+            .unwrap();
+        assert_eq!(sysctl["enabled"], true);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/extensions/gardenwall-plugin-wireguard/rollback")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        let wg = body["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "gardenwall-plugin-wireguard")
+            .unwrap();
+        assert_eq!(wg["version"], "0.1.0");
+
+        // Stage and commit with confirm_timeout to create pending_confirm
+        let valid_pkl = r#"
+amends "schema.pkl"
+interfaces {
+  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan"; fastPath = true }
+  ["lan0"] { device = "eth1"; addresses = new { "10.10.0.1/24" }; zone = "lan" }
+}
+routing { asn = 65088; routerId = "10.10.0.1" }
+"#;
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/candidate")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "pkl_source": valid_pkl })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/commit")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"confirm_timeout_secs":30}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Reboot without force during pending_confirm -> 409 Conflict
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/reboot")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert!(!mock_updates.is_reboot_scheduled().await);
+
+        // Reboot with force=true -> 200 OK
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/system/reboot")
+                    .header(header::AUTHORIZATION, "Bearer sys-tok")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"force":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["scheduled"], true);
+        assert!(mock_updates.is_reboot_scheduled().await);
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ use crate::{
     commit::CommitManager,
     git_store::GitConfigStore,
     types::{DataplaneBackend, RouterConfig},
+    updates::{MockUpdateBackend, UpdateBackend, UpdateManager},
 };
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -76,6 +77,10 @@ pub struct ServeArgs {
     /// Directory containing built static Web UI assets
     #[arg(long, default_value = "ui/dist")]
     pub ui_dir: Option<PathBuf>,
+
+    /// Directory containing Gardenwall plugin manifests and UI bundles
+    #[arg(long, default_value = "/usr/share/gardenwall/plugins")]
+    pub plugins_dir: PathBuf,
 
     /// Bearer token for mutating API endpoints (falls back to GARDENWALL_AUTH_TOKEN;
     /// if unset and --no-auth is not passed, a random 32-byte hex token is generated)
@@ -156,6 +161,52 @@ pub enum CtlAction {
     },
     /// List configuration revision history
     History,
+    /// Manage OS updates, system extensions, and reboots
+    System(SystemCtlArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SystemCtlArgs {
+    #[command(subcommand)]
+    pub action: SystemAction,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SystemAction {
+    /// Show current OS slot, installed extensions, and active update job
+    Status,
+    /// Check for available OS and extension updates
+    Check,
+    /// Apply an update for a component ("host" or extension name)
+    Update {
+        /// Component name ("host" or extension name)
+        component: String,
+        /// Optional target version
+        version: Option<String>,
+    },
+    /// List installed system and configuration extensions
+    Extensions,
+    /// Enable an installed extension
+    Enable {
+        /// Extension name
+        name: String,
+    },
+    /// Disable an installed extension
+    Disable {
+        /// Extension name
+        name: String,
+    },
+    /// Roll back an extension to its previous version
+    Rollback {
+        /// Extension name
+        name: String,
+    },
+    /// Reboot the system (409 if commit-confirm is pending unless --force)
+    Reboot {
+        /// Force reboot even if commit-confirm is pending
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn generate_random_hex_token() -> Result<String> {
@@ -183,6 +234,18 @@ pub fn resolve_auth_token(args: &ServeArgs) -> Result<Option<String>> {
 }
 
 pub async fn run_serve(args: ServeArgs, backend: Arc<dyn DataplaneBackend>) -> Result<()> {
+    let update_backend: Arc<dyn UpdateBackend> = Arc::new(MockUpdateBackend::with_dirs(
+        Some(args.plugins_dir.clone()),
+        args.ui_dir.clone(),
+    ));
+    run_serve_with_updates(args, backend, update_backend).await
+}
+
+pub async fn run_serve_with_updates(
+    args: ServeArgs,
+    backend: Arc<dyn DataplaneBackend>,
+    update_backend: Arc<dyn UpdateBackend>,
+) -> Result<()> {
     let (initial_cfg, initial_pkl) =
         RouterConfig::load_from_pkl_with_source(&args.config, &args.config_dir)
             .await
@@ -232,7 +295,8 @@ pub async fn run_serve(args: ServeArgs, backend: Arc<dyn DataplaneBackend>) -> R
         )
         .await,
     );
-    let router = api::build_router(commit, auth_token, args.ui_dir.clone());
+    let updates = Arc::new(UpdateManager::new(update_backend, Arc::clone(&commit)));
+    let router = api::build_router_with_updates(commit, updates, auth_token, args.ui_dir.clone());
 
     if let Some(sock_path) = args.unix_socket {
         api::serve_unix(&sock_path, router).await
@@ -358,38 +422,73 @@ where
 
 pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
     let (method, endpoint, body) = match &args.action {
-        CtlAction::Status => (Method::GET, "/api/v1/status", None),
+        CtlAction::Status => (Method::GET, "/api/v1/status".to_string(), None),
         CtlAction::Stage { file } => {
             let pkl_source = tokio::fs::read_to_string(file)
                 .await
                 .with_context(|| format!("failed reading Pkl file {}", file.display()))?;
             (
                 Method::POST,
-                "/api/v1/candidate",
+                "/api/v1/candidate".to_string(),
                 Some(serde_json::to_vec(&json!({ "pkl_source": pkl_source }))?),
             )
         }
-        CtlAction::Diff => (Method::GET, "/api/v1/diff", None),
+        CtlAction::Diff => (Method::GET, "/api/v1/diff".to_string(), None),
         CtlAction::Commit {
             confirm_timeout,
             message,
         } => (
             Method::POST,
-            "/api/v1/commit",
+            "/api/v1/commit".to_string(),
             Some(serde_json::to_vec(&json!({
                 "confirm_timeout_secs": confirm_timeout,
                 "message": message,
             }))?),
         ),
-        CtlAction::Confirm => (Method::POST, "/api/v1/confirm", None),
+        CtlAction::Confirm => (Method::POST, "/api/v1/confirm".to_string(), None),
         CtlAction::Rollback { revision } => (
             Method::POST,
-            "/api/v1/rollback",
+            "/api/v1/rollback".to_string(),
             Some(serde_json::to_vec(&json!({ "revision": revision }))?),
         ),
-        CtlAction::History => (Method::GET, "/api/v1/history", None),
+        CtlAction::History => (Method::GET, "/api/v1/history".to_string(), None),
+        CtlAction::System(sys) => match &sys.action {
+            SystemAction::Status | SystemAction::Extensions => {
+                (Method::GET, "/api/v1/system/status".to_string(), None)
+            }
+            SystemAction::Check => (Method::POST, "/api/v1/system/updates/check".to_string(), None),
+            SystemAction::Update { component, version } => (
+                Method::POST,
+                "/api/v1/system/updates/apply".to_string(),
+                Some(serde_json::to_vec(&json!({
+                    "component": component,
+                    "version": version,
+                }))?),
+            ),
+            SystemAction::Enable { name } => (
+                Method::POST,
+                format!("/api/v1/system/extensions/{name}/enable"),
+                None,
+            ),
+            SystemAction::Disable { name } => (
+                Method::POST,
+                format!("/api/v1/system/extensions/{name}/disable"),
+                None,
+            ),
+            SystemAction::Rollback { name } => (
+                Method::POST,
+                format!("/api/v1/system/extensions/{name}/rollback"),
+                None,
+            ),
+            SystemAction::Reboot { force } => (
+                Method::POST,
+                "/api/v1/system/reboot".to_string(),
+                Some(serde_json::to_vec(&json!({ "force": force }))?),
+            ),
+        },
     };
 
+    let endpoint_ref = endpoint.as_str();
     let (status, bytes) = match parse_target_url(&args.url)? {
         TargetTransport::Tcp {
             host_header,
@@ -399,7 +498,7 @@ pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
             let stream = TcpStream::connect(&addr)
                 .await
                 .with_context(|| format!("failed connecting to {addr}"))?;
-            let full_path = format!("{base_path}{endpoint}");
+            let full_path = format!("{base_path}{endpoint_ref}");
             send_http(
                 stream,
                 &host_header,
@@ -417,7 +516,7 @@ pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
             let stream = UnixStream::connect(&socket_path)
                 .await
                 .with_context(|| format!("failed connecting to {}", socket_path.display()))?;
-            let full_path = format!("{base_path}{endpoint}");
+            let full_path = format!("{base_path}{endpoint_ref}");
             send_http(
                 stream,
                 "localhost",
@@ -440,6 +539,17 @@ pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| parsed.to_string());
         bail!("HTTP {}: {}", status.as_u16(), msg);
+    }
+
+    if matches!(
+        args.action,
+        CtlAction::System(SystemCtlArgs {
+            action: SystemAction::Extensions
+        })
+    ) {
+        if let Some(exts) = parsed.get("extensions") {
+            return Ok(exts.clone());
+        }
     }
 
     Ok(parsed)
@@ -522,6 +632,40 @@ mod tests {
             }
             _ => panic!("expected ctl"),
         }
+
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "ctl",
+            "system",
+            "update",
+            "gardenwall-ui",
+            "1.0.1",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ctl(c) => match c.action {
+                CtlAction::System(s) => assert!(matches!(
+                    s.action,
+                    SystemAction::Update {
+                        ref component,
+                        version: Some(ref v),
+                    } if component == "gardenwall-ui" && v == "1.0.1"
+                )),
+                _ => panic!("expected ctl system"),
+            },
+            _ => panic!("expected ctl"),
+        }
+
+        let cli = Cli::try_parse_from(["routerd", "ctl", "system", "reboot", "--force"]).unwrap();
+        match cli.command {
+            Commands::Ctl(c) => match c.action {
+                CtlAction::System(s) => {
+                    assert!(matches!(s.action, SystemAction::Reboot { force: true }))
+                }
+                _ => panic!("expected ctl system"),
+            },
+            _ => panic!("expected ctl"),
+        }
     }
 
     #[test]
@@ -536,6 +680,7 @@ mod tests {
             bpf_pin_path: "/tmp/pin".into(),
             frr_dir: "/tmp/frr".into(),
             ui_dir: None,
+            plugins_dir: "/tmp/plugins".into(),
             auth_token: None,
             no_auth: true,
             git_state_dir: "/tmp/git-hist".into(),

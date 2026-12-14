@@ -1,0 +1,15 @@
+[Transfer]
+Verify=yes
+
+[Source]
+Type=url-file
+Path=https://github.com/ta-vroom/gardenwall/releases/latest/download/
+MatchPattern=gardenwall-plugin-example_@v_%a.raw.zst
+
+[Target]
+Type=regular-file
+Path=/var/lib/extensions
+MatchPattern=gardenwall-plugin-example_@v.raw
+CurrentSymlink=gardenwall-plugin-example.raw
+Mode=0644
+InstancesMax=2

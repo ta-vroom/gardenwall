@@ -277,11 +277,107 @@ export type WsEventType =
   | 'committed'
   | 'confirmed'
   | 'rolled_back'
-  | 'telemetry_updated';
+  | 'telemetry_updated'
+  | 'update_started'
+  | 'update_progress'
+  | 'update_completed'
+  | 'update_failed'
+  | 'extensions_refreshed'
+  | 'ui_updated';
 
 export interface WsEvent {
   type: WsEventType | string;
   [key: string]: unknown;
+}
+
+export type ExtensionKind = 'sysext' | 'confext';
+export type BlessStatus = 'good' | 'indeterminate' | 'dirty' | 'bad' | 'disabled' | 'unknown';
+
+export interface SystemSlotInfo {
+  os_id: string;
+  os_pretty_name: string;
+  image_id: string;
+  image_version: string;
+  sysext_level: string | null;
+  active_slot: string;
+  bless_status: BlessStatus;
+  reboot_required: boolean;
+  staged_os_version: string | null;
+}
+
+export interface InstalledExtension {
+  name: string;
+  kind: ExtensionKind;
+  version: string;
+  previous_version: string | null;
+  enabled: boolean;
+  merged: boolean;
+  path: string;
+  verified: boolean;
+}
+
+export interface ComponentUpdateInfo {
+  component: string;
+  kind: 'os' | 'sysext' | 'confext';
+  current_version: string | null;
+  available_version: string | null;
+  update_available: boolean;
+  requires_reboot: boolean;
+  description: string;
+}
+
+export interface UpdateJobStatus {
+  job_id: string;
+  component: string;
+  target_version: string | null;
+  state: 'running' | 'completed' | 'failed';
+  progress_pct: number;
+  message: string;
+  started_at_unix_ms: number;
+  finished_at_unix_ms: number | null;
+}
+
+export interface PluginManifest {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  nav_label: string;
+  ui_entry: string | null;
+  min_api_version: string | null;
+  systemd_units: string[];
+}
+
+export interface SystemStatusResponse {
+  mode: DataplaneMode | string;
+  slot: SystemSlotInfo;
+  extensions: InstalledExtension[];
+  active_job: UpdateJobStatus | null;
+  ui_version: string | null;
+}
+
+export interface SystemUpdatesResponse {
+  checked_at_unix_ms: number | null;
+  components: ComponentUpdateInfo[];
+  active_job: UpdateJobStatus | null;
+}
+
+export interface PluginsResponse {
+  plugins: PluginManifest[];
+}
+
+export interface ApplyUpdateRequest {
+  component: string;
+  version?: string;
+}
+
+export interface ApplyUpdateResponse {
+  job: UpdateJobStatus;
+}
+
+export interface RebootResponse {
+  scheduled: boolean;
+  delay_secs: number;
 }
 
 export type NavTab =
@@ -291,7 +387,9 @@ export type NavTab =
   | 'routing'
   | 'firewall'
   | 'studio'
-  | 'history';
+  | 'history'
+  | 'system'
+  | `plugin:${string}`;
 
 export interface ToastItem {
   id: number;
@@ -299,6 +397,20 @@ export interface ToastItem {
   title: string;
   detail?: string;
   createdAt: number;
+}
+
+export interface PluginContext {
+  manifest: PluginManifest;
+  state: AppState;
+  escapeHtml: (value: unknown) => string;
+  notify: (level: ToastItem['level'], title: string, detail?: string) => void;
+  refresh: () => Promise<void>;
+}
+
+export interface LoadedUiPlugin {
+  manifest: PluginManifest;
+  render: (ctx: PluginContext) => string;
+  onAction?: (ctx: PluginContext, action: string, el: HTMLElement) => void | Promise<void>;
 }
 
 export interface AppState {
@@ -331,4 +443,10 @@ export interface AppState {
   hasToken: boolean;
   toasts: ToastItem[];
   lastError: string | null;
+  systemStatus: SystemStatusResponse | null;
+  systemUpdates: SystemUpdatesResponse | null;
+  plugins: PluginManifest[];
+  loadedPlugins: Record<string, LoadedUiPlugin>;
+  updateBusy: boolean;
+  uiUpdateAvailable: string | null;
 }

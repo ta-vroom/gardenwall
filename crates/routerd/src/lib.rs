@@ -9,3 +9,4 @@ pub mod git_store;
 pub mod netlink;
 pub mod nftables;
 pub mod types;
+pub mod updates;

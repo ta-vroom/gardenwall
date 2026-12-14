@@ -1,4 +1,6 @@
 import type {
+  ApplyUpdateRequest,
+  ApplyUpdateResponse,
   CandidateResponse,
   CommitRequest,
   CommitResponse,
@@ -10,12 +12,16 @@ import type {
   HistoryResponse,
   PacketSimRequest,
   PacketSimResult,
+  PluginsResponse,
+  RebootResponse,
   RollbackRequest,
   RollbackResponse,
   RunningResponse,
   StageCandidateRequest,
   StageCandidateResponse,
   StatusResponse,
+  SystemStatusResponse,
+  SystemUpdatesResponse,
   WsEvent,
 } from './types.js';
 
@@ -200,6 +206,55 @@ export class GardenwallApiClient {
 
   simulatePacket(req: PacketSimRequest): Promise<PacketSimResult> {
     return this.request<PacketSimResult>('POST', '/api/v1/simulate/packet', req);
+  }
+
+  getSystemStatus(): Promise<SystemStatusResponse> {
+    return this.request<SystemStatusResponse>('GET', '/api/v1/system/status');
+  }
+
+  getSystemUpdates(): Promise<SystemUpdatesResponse> {
+    return this.request<SystemUpdatesResponse>('GET', '/api/v1/system/updates');
+  }
+
+  checkSystemUpdates(): Promise<SystemUpdatesResponse> {
+    return this.request<SystemUpdatesResponse>('POST', '/api/v1/system/updates/check');
+  }
+
+  applySystemUpdate(req: ApplyUpdateRequest): Promise<ApplyUpdateResponse> {
+    return this.request<ApplyUpdateResponse>('POST', '/api/v1/system/updates/apply', req);
+  }
+
+  enableExtension(name: string): Promise<SystemStatusResponse> {
+    return this.request<SystemStatusResponse>(
+      'POST',
+      `/api/v1/system/extensions/${encodeURIComponent(name)}/enable`,
+    );
+  }
+
+  disableExtension(name: string): Promise<SystemStatusResponse> {
+    return this.request<SystemStatusResponse>(
+      'POST',
+      `/api/v1/system/extensions/${encodeURIComponent(name)}/disable`,
+    );
+  }
+
+  rollbackExtension(name: string): Promise<SystemStatusResponse> {
+    return this.request<SystemStatusResponse>(
+      'POST',
+      `/api/v1/system/extensions/${encodeURIComponent(name)}/rollback`,
+    );
+  }
+
+  rebootSystem(force?: boolean): Promise<RebootResponse> {
+    return this.request<RebootResponse>(
+      'POST',
+      '/api/v1/system/reboot',
+      force !== undefined ? { force } : {},
+    );
+  }
+
+  getPlugins(): Promise<PluginsResponse> {
+    return this.request<PluginsResponse>('GET', '/api/v1/plugins');
   }
 
   buildWsUrl(): string {

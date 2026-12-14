@@ -2,12 +2,13 @@ module gardenwall_state 1.0;
 
 require {
     type sshd_t;
+    type systemd_importd_t;
     type var_t;
     type var_lib_t;
     type sshd_key_t;
     type ssh_home_t;
-    class dir { getattr open read search };
-    class file { getattr open read };
+    class dir { getattr open read search write add_name remove_name };
+    class file { create getattr setattr open read write append rename unlink lock };
 }
 
 allow sshd_t var_t:dir { getattr search };
@@ -16,3 +17,6 @@ allow sshd_t sshd_key_t:dir { getattr search open read };
 allow sshd_t sshd_key_t:file { getattr open read };
 allow sshd_t ssh_home_t:dir { getattr search open read };
 allow sshd_t ssh_home_t:file { getattr open read };
+
+allow systemd_importd_t var_lib_t:dir { getattr search read open write add_name remove_name };
+allow systemd_importd_t var_lib_t:file { create getattr setattr open read write append rename unlink lock };

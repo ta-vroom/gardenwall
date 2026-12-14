@@ -1,0 +1,10 @@
+{
+  "id": "example",
+  "name": "Example Sysext Plugin",
+  "version": "1.0.0",
+  "description": "Example Gardenwall UI plugin packaged as a signed systemd-sysext image.",
+  "nav_label": "Example Plugin",
+  "ui_entry": "/plugins/example/index.js",
+  "min_api_version": "0.1.0",
+  "systemd_units": []
+}

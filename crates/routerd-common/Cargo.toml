@@ -2,6 +2,7 @@
 name = "routerd-common"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [features]
 default = []

@@ -1,4 +1,5 @@
 import { ApiError, GardenwallApiClient, ReconnectingWsClient } from './api.js';
+import { loadPluginModule, syncPluginModules, type PluginImporter, type PluginLoader } from './plugins.js';
 import type {
   AppState,
   ConfigDiff,
@@ -9,10 +10,16 @@ import type {
   PendingConfirmInfo,
   RouterConfig,
   ToastItem,
+  UpdateJobStatus,
   WsEvent,
 } from './types.js';
 
 export type StateListener = (state: AppState) => void;
+
+export interface AppStoreOptions {
+  importer?: PluginImporter;
+  pluginLoader?: PluginLoader;
+}
 
 const THEME_STORAGE_KEY = 'gardenwall_theme';
 const ADVANCED_STORAGE_KEY = 'gardenwall_advanced_mode';
@@ -106,6 +113,12 @@ export function createInitialState(hasToken: boolean): AppState {
     hasToken,
     toasts: [],
     lastError: null,
+    systemStatus: null,
+    systemUpdates: null,
+    plugins: [],
+    loadedPlugins: {},
+    updateBusy: false,
+    uiUpdateAvailable: null,
   };
 }
 
@@ -124,14 +137,18 @@ export class AppStore {
   private state: AppState;
   private readonly listeners = new Set<StateListener>();
   private readonly api: GardenwallApiClient;
+  private readonly pluginImporter?: PluginImporter;
+  private readonly pluginLoader: PluginLoader;
   private wsClient: ReconnectingWsClient | null = null;
   private confirmTimer: ReturnType<typeof setInterval> | null = null;
   private telemetryTimer: ReturnType<typeof setInterval> | null = null;
   private toastSeq = 1;
   private expiredRefreshTriggered = false;
 
-  constructor(api: GardenwallApiClient) {
+  constructor(api: GardenwallApiClient, options: AppStoreOptions = {}) {
     this.api = api;
+    this.pluginImporter = options.importer;
+    this.pluginLoader = options.pluginLoader ?? loadPluginModule;
     this.state = createInitialState(Boolean(api.getToken()));
   }
 
@@ -384,6 +401,25 @@ export class AppStore {
     }
   }
 
+  dismissUiUpdateBanner(): void {
+    if (this.state.uiUpdateAvailable !== null) {
+      this.setState({ uiUpdateAvailable: null });
+    }
+  }
+
+  private patchActiveJob(job: UpdateJobStatus | null): void {
+    const patch: Partial<AppState> = {};
+    if (this.state.systemStatus) {
+      patch.systemStatus = { ...this.state.systemStatus, active_job: job };
+    }
+    if (this.state.systemUpdates) {
+      patch.systemUpdates = { ...this.state.systemUpdates, active_job: job };
+    }
+    if (patch.systemStatus || patch.systemUpdates) {
+      this.setState(patch);
+    }
+  }
+
   async handleWsEvent(event: WsEvent): Promise<void> {
     switch (event.type) {
       case 'telemetry_updated':
@@ -413,15 +449,112 @@ export class AppStore {
         this.addToast('warning', 'Configuration rolled back');
         await this.refreshAll();
         break;
+      case 'update_started': {
+        const job: UpdateJobStatus = {
+          job_id: String(event.job_id ?? ''),
+          component: String(event.component ?? ''),
+          target_version: typeof event.target_version === 'string' ? event.target_version : null,
+          state: 'running',
+          progress_pct: 0,
+          message: 'Starting update…',
+          started_at_unix_ms: Date.now(),
+          finished_at_unix_ms: null,
+        };
+        this.patchActiveJob(job);
+        break;
+      }
+      case 'update_progress': {
+        const existing =
+          this.state.systemStatus?.active_job ?? this.state.systemUpdates?.active_job ?? null;
+        const progressRaw = Number(event.progress_pct ?? existing?.progress_pct ?? 0);
+        const progress_pct = Number.isFinite(progressRaw)
+          ? Math.max(0, Math.min(100, progressRaw))
+          : 0;
+        const job: UpdateJobStatus = {
+          job_id: String(event.job_id ?? existing?.job_id ?? ''),
+          component: String(event.component ?? existing?.component ?? ''),
+          target_version: existing?.target_version ?? null,
+          state: 'running',
+          progress_pct,
+          message: String(event.message ?? existing?.message ?? ''),
+          started_at_unix_ms: existing?.started_at_unix_ms ?? Date.now(),
+          finished_at_unix_ms: null,
+        };
+        this.patchActiveJob(job);
+        break;
+      }
+      case 'update_completed': {
+        const comp = String(event.component ?? 'component');
+        const ver = typeof event.version === 'string' && event.version ? ` (${event.version})` : '';
+        const detail = event.requires_reboot ? 'Reboot required to activate new slot.' : undefined;
+        this.addToast('success', `Update completed: ${comp}${ver}`, detail);
+        await this.refreshAll();
+        break;
+      }
+      case 'update_failed': {
+        const comp = String(event.component ?? 'component');
+        const errMsg = typeof event.error === 'string' ? event.error : 'Update job failed';
+        this.addToast('error', `Update failed: ${comp}`, errMsg);
+        await this.refreshAll();
+        break;
+      }
+      case 'extensions_refreshed':
+        await this.refreshSystemAndPlugins();
+        break;
+      case 'ui_updated': {
+        const version = String(event.version ?? '').trim();
+        const displayVersion = version ? `v${version.replace(/^v/, '')}` : 'a new version';
+        this.setState({ uiUpdateAvailable: version || 'new' });
+        this.addToast(
+          'info',
+          `Web UI updated to ${displayVersion}`,
+          'Reload the page to switch to the new UI bundle.',
+        );
+        break;
+      }
       default:
         await this.refreshAll();
         break;
     }
   }
 
+  async refreshSystemAndPlugins(): Promise<void> {
+    const [systemStatus, pluginsRes] = await Promise.all([
+      this.api.getSystemStatus().catch(() => null),
+      this.api.getPlugins().catch(() => null),
+    ]);
+
+    const nextPlugins = pluginsRes ? pluginsRes.plugins : this.state.plugins;
+    const loadedPlugins = pluginsRes
+      ? await syncPluginModules(
+          nextPlugins,
+          this.state.loadedPlugins,
+          this.pluginLoader,
+          this.pluginImporter,
+        )
+      : this.state.loadedPlugins;
+
+    this.setState({
+      systemStatus: systemStatus ?? this.state.systemStatus,
+      plugins: nextPlugins,
+      loadedPlugins,
+    });
+  }
+
   async refreshAll(): Promise<void> {
     try {
-      const [health, status, running, candidate, diff, history, telemetry] = await Promise.all([
+      const [
+        health,
+        status,
+        running,
+        candidate,
+        diff,
+        history,
+        telemetry,
+        systemStatus,
+        systemUpdates,
+        pluginsRes,
+      ] = await Promise.all([
         this.api.getHealth(),
         this.api.getStatus(),
         this.api.getRunning(),
@@ -429,7 +562,20 @@ export class AppStore {
         this.api.getDiff(),
         this.api.getHistory(),
         this.api.getTelemetry(),
+        this.api.getSystemStatus().catch(() => null),
+        this.api.getSystemUpdates().catch(() => null),
+        this.api.getPlugins().catch(() => null),
       ]);
+
+      const nextPlugins = pluginsRes ? pluginsRes.plugins : this.state.plugins;
+      const loadedPlugins = pluginsRes
+        ? await syncPluginModules(
+            nextPlugins,
+            this.state.loadedPlugins,
+            this.pluginLoader,
+            this.pluginImporter,
+          )
+        : this.state.loadedPlugins;
 
       const shouldUpdateEditor = !this.state.editorDirty;
       const nextEditorSource = shouldUpdateEditor
@@ -453,6 +599,10 @@ export class AppStore {
         diff,
         history,
         telemetry,
+        systemStatus,
+        systemUpdates,
+        plugins: nextPlugins,
+        loadedPlugins,
         editorSource: nextEditorSource,
         pendingRemainingSecs: remaining,
         hasToken: Boolean(this.api.getToken()),
@@ -608,6 +758,130 @@ export class AppStore {
       const msg = this.handleError(err, 'Packet simulation');
       this.setState({ simLoading: false, simError: msg });
       this.addToast('error', 'Simulation failed', msg);
+      return false;
+    }
+  }
+
+  async checkForUpdates(): Promise<boolean> {
+    this.setState({ updateBusy: true });
+    try {
+      const systemUpdates = await this.api.checkSystemUpdates();
+      this.setState({ updateBusy: false, systemUpdates });
+      const availableCount = systemUpdates.components.filter((c) => c.update_available).length;
+      if (availableCount > 0) {
+        this.addToast('info', `${availableCount} update(s) available`);
+      } else {
+        this.addToast('success', 'System is up to date');
+      }
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'Check updates');
+      this.setState({ updateBusy: false });
+      this.addToast('error', 'Update check failed', msg);
+      return false;
+    }
+  }
+
+  async applyUpdate(component: string, version?: string): Promise<boolean> {
+    this.setState({ updateBusy: true });
+    try {
+      const res = await this.api.applySystemUpdate(
+        version !== undefined ? { component, version } : { component },
+      );
+      this.setState({ updateBusy: false });
+      this.patchActiveJob(res.job);
+      this.addToast('info', `Started update for ${component}`, res.job.message);
+      if (res.job.state !== 'running') {
+        await this.refreshAll();
+      }
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'Apply update');
+      this.setState({ updateBusy: false });
+      this.addToast('error', `Failed to update ${component}`, msg);
+      return false;
+    }
+  }
+
+  async toggleExtension(name: string, enable: boolean): Promise<boolean> {
+    this.setState({ updateBusy: true });
+    try {
+      const systemStatus = enable
+        ? await this.api.enableExtension(name)
+        : await this.api.disableExtension(name);
+      const pluginsRes = await this.api.getPlugins().catch(() => null);
+      const nextPlugins = pluginsRes ? pluginsRes.plugins : this.state.plugins;
+      const loadedPlugins = pluginsRes
+        ? await syncPluginModules(
+            nextPlugins,
+            this.state.loadedPlugins,
+            this.pluginLoader,
+            this.pluginImporter,
+          )
+        : this.state.loadedPlugins;
+
+      this.setState({
+        updateBusy: false,
+        systemStatus,
+        plugins: nextPlugins,
+        loadedPlugins,
+      });
+      this.addToast('success', `Extension ${name} ${enable ? 'enabled' : 'disabled'}`);
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, `${enable ? 'Enable' : 'Disable'} extension`);
+      this.setState({ updateBusy: false });
+      this.addToast('error', `Failed to ${enable ? 'enable' : 'disable'} ${name}`, msg);
+      return false;
+    }
+  }
+
+  async rollbackExtension(name: string): Promise<boolean> {
+    this.setState({ updateBusy: true });
+    try {
+      const systemStatus = await this.api.rollbackExtension(name);
+      const pluginsRes = await this.api.getPlugins().catch(() => null);
+      const nextPlugins = pluginsRes ? pluginsRes.plugins : this.state.plugins;
+      const loadedPlugins = pluginsRes
+        ? await syncPluginModules(
+            nextPlugins,
+            this.state.loadedPlugins,
+            this.pluginLoader,
+            this.pluginImporter,
+          )
+        : this.state.loadedPlugins;
+
+      this.setState({
+        updateBusy: false,
+        systemStatus,
+        plugins: nextPlugins,
+        loadedPlugins,
+      });
+      this.addToast('warning', `Rolled back extension ${name}`);
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'Rollback extension');
+      this.setState({ updateBusy: false });
+      this.addToast('error', `Failed to roll back ${name}`, msg);
+      return false;
+    }
+  }
+
+  async rebootSystem(force?: boolean): Promise<boolean> {
+    this.setState({ updateBusy: true });
+    try {
+      const res = await this.api.rebootSystem(force);
+      this.setState({ updateBusy: false });
+      this.addToast(
+        'warning',
+        'System reboot scheduled',
+        `Appliance rebooting in ${res.delay_secs}s.`,
+      );
+      return true;
+    } catch (err) {
+      const msg = this.handleError(err, 'System reboot');
+      this.setState({ updateBusy: false });
+      this.addToast('error', 'Reboot request failed', msg);
       return false;
     }
   }

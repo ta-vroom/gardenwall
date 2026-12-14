@@ -1,6 +1,32 @@
 import type { AppState } from '../types.js';
 import { escapeHtml, formatCountdown } from '../utils.js';
 
+export function renderUiUpdateBanner(state: AppState): string {
+  const version = state.uiUpdateAvailable;
+  if (!version) return '';
+
+  const formattedVersion = version === 'new' ? 'new version' : version.startsWith('v') ? version : `v${version}`;
+
+  return `
+    <div class="ui-update-banner" role="status" aria-live="polite">
+      <div class="ui-update-banner-info">
+        <span class="badge badge-mgmt">UI UPDATED</span>
+        <span>
+          Web UI updated to <strong class="mono">${escapeHtml(formattedVersion)}</strong> — Reload to load the new console bundle.
+        </span>
+      </div>
+      <div class="ui-update-banner-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="reload-ui">
+          Reload Now
+        </button>
+        <button type="button" class="btn btn-sm" data-action="dismiss-ui-update" aria-label="Dismiss UI update banner">
+          Dismiss
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 export function renderConfirmBanner(state: AppState): string {
   const pending = state.status?.pending_confirm;
   if (!pending) return '';

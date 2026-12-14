@@ -32,7 +32,7 @@ gardenwall/
 │           ├── api.rs          # Axum REST/WebSocket API, Bearer auth, static UI serving
 │           ├── cli.rs          # serve, validate, and ctl commands
 │           └── main.rs         # CLI entrypoint wiring
-├── mkosi/                      # mkosi image definitions, iota submodule, initrd, profiles, and overlays
+├── image/                      # mkosi image definitions, iota submodule, initrd, profiles, and overlays
 └── ui/                         # Zero-npm TypeScript SPA compiled via Node v26 stripTypeScriptTypes
     ├── build.mjs               # Compiles ui/src/**/*.ts -> ui/dist/
     ├── index.html
@@ -108,3 +108,9 @@ Gardenwall ships a `mkosi` build system under `mkosi/` (auto-discovered by `mkos
    # Or with an explicit version or optional SSH-unlocked LUKS /var profile:
    just build-image 1.0.0 --profile=ssh-var-luks
    ```
+
+## License
+
+- **Gardenwall (`routerd`, `ui/`, `config/`, `image/`):** Licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)).
+- **`crates/routerd-common`:** Licensed under the GNU General Public License v2.0 or later ([crates/routerd-common/LICENSE](crates/routerd-common/LICENSE)).
+- **`crates/routerd-ebpf`:** Licensed under the GNU General Public License v2.0 only ([crates/routerd-ebpf/LICENSE](crates/routerd-ebpf/LICENSE)) for Linux kernel eBPF verifier compatibility.

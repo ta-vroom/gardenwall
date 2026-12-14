@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-STAGE_DIR="$ROOT_DIR/mkosi/.mkosi.stage"
+STAGE_DIR="$ROOT_DIR/image/.mkosi.stage"
 TARGET="${GARDENWALL_RUST_TARGET:-x86_64-unknown-linux-musl}"
 ALLOW_HOST_GLIBC="${GARDENWALL_ALLOW_HOST_GLIBC:-0}"
 REQUIRE_EBPF="${GARDENWALL_REQUIRE_EBPF:-0}"
@@ -64,6 +64,11 @@ install -d -m 0755 \
 
 install -m 0755 "$ROUTERD_BIN" "$STAGE_DIR/usr/bin/routerd"
 cp -a "$ROOT_DIR/ui/dist/." "$STAGE_DIR/usr/share/gardenwall/ui/"
+UI_VERSION="${GARDENWALL_IMAGE_VERSION:-dev}"
+UI_VERSION_ESCAPED="${UI_VERSION//\\/\\\\}"
+UI_VERSION_ESCAPED="${UI_VERSION_ESCAPED//\"/\\\"}"
+printf '{"version":"%s"}\n' "$UI_VERSION_ESCAPED" > "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
+chmod 0644 "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
 install -m 0644 "$ROOT_DIR"/config/*.pkl "$STAGE_DIR/usr/share/gardenwall/config/"
 
 if [ -n "$EBPF_OBJ" ] && [ -f "$EBPF_OBJ" ]; then

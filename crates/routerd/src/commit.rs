@@ -107,6 +107,34 @@ pub enum RouterEvent {
     TelemetryUpdated {
         telemetry: DataplaneTelemetry,
     },
+    UpdateStarted {
+        job_id: String,
+        component: String,
+        target_version: Option<String>,
+    },
+    UpdateProgress {
+        job_id: String,
+        component: String,
+        progress_pct: u8,
+        message: String,
+    },
+    UpdateCompleted {
+        job_id: String,
+        component: String,
+        version: String,
+        requires_reboot: bool,
+    },
+    UpdateFailed {
+        job_id: String,
+        component: String,
+        error: String,
+    },
+    ExtensionsRefreshed {
+        extensions_count: usize,
+    },
+    UiUpdated {
+        version: String,
+    },
 }
 
 #[derive(Debug, Clone)]

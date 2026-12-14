@@ -110,6 +110,85 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
         summary: { interfaces: 2, neighbors: 1, blocklist: 2, firewall_rules: 1, snat_rules: 1 },
       },
     ],
+    systemSlot: {
+      os_id: 'gardenwall',
+      os_pretty_name: 'Gardenwall OS 1.0.0',
+      image_id: 'gardenwall',
+      image_version: '1.0.0',
+      sysext_level: '1',
+      active_slot: 'a',
+      bless_status: 'good',
+      reboot_required: false,
+      staged_os_version: null,
+    },
+    extensions: [
+      {
+        name: 'gardenwall-ui',
+        kind: 'sysext',
+        version: '1.0.0',
+        previous_version: '0.9.0',
+        enabled: true,
+        merged: true,
+        path: '/var/lib/extensions/gardenwall-ui.raw',
+        verified: true,
+      },
+      {
+        name: 'gardenwall-plugin-example',
+        kind: 'sysext',
+        version: '1.0.0',
+        previous_version: null,
+        enabled: true,
+        merged: true,
+        path: '/var/lib/extensions/gardenwall-plugin-example.raw',
+        verified: true,
+      },
+    ],
+    updatesCheckedAt: 1700000001000,
+    updatesComponents: [
+      {
+        component: 'host',
+        kind: 'os',
+        current_version: '1.0.0',
+        available_version: '1.1.0',
+        update_available: true,
+        requires_reboot: true,
+        description: 'Base OS image update',
+      },
+      {
+        component: 'gardenwall-ui',
+        kind: 'sysext',
+        current_version: '1.0.0',
+        available_version: '1.0.1',
+        update_available: true,
+        requires_reboot: false,
+        description: 'Gardenwall Web UI bundle',
+      },
+    ],
+    activeJob: null,
+    uiVersion: '1.0.0',
+    rebootScheduled: null,
+    plugins: [
+      {
+        id: 'example',
+        name: 'Example Sysext Plugin',
+        version: '1.0.0',
+        description: 'Sample plugin delivered via sysext',
+        nav_label: 'Example Plugin',
+        ui_entry: '/plugins/example/index.js',
+        min_api_version: '0.1.0',
+        systemd_units: ['gardenwall-example.service'],
+      },
+      {
+        id: 'headless',
+        name: 'Headless Telemetry Extension',
+        version: '0.2.0',
+        description: 'Background unit without UI tab',
+        nav_label: 'Headless',
+        ui_entry: null,
+        min_api_version: '0.1.0',
+        systemd_units: [],
+      },
+    ],
   };
 
   const artifactsFor = (cfg) => ({
@@ -321,6 +400,99 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       });
     }
 
+    const systemStatusPayload = () => ({
+      mode: 'mock',
+      slot: state.systemSlot,
+      extensions: state.extensions,
+      active_job: state.activeJob,
+      ui_version: state.uiVersion,
+    });
+
+    if (req.method === 'GET' && url.pathname === '/api/v1/system/status') {
+      return send(200, systemStatusPayload());
+    }
+    if (req.method === 'GET' && url.pathname === '/api/v1/system/updates') {
+      return send(200, {
+        checked_at_unix_ms: state.updatesCheckedAt,
+        components: state.updatesComponents,
+        active_job: state.activeJob,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/system/updates/check') {
+      if (!isAuthed()) return send(401, { error: 'Unauthorized' });
+      state.updatesCheckedAt = Date.now();
+      return send(200, {
+        checked_at_unix_ms: state.updatesCheckedAt,
+        components: state.updatesComponents,
+        active_job: state.activeJob,
+      });
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/system/updates/apply') {
+      if (!isAuthed()) return send(401, { error: 'Unauthorized' });
+      const component = String(body.component ?? '');
+      const compInfo = state.updatesComponents.find((c) => c.component === component);
+      if (!compInfo) {
+        return send(404, { error: `Unknown component: ${component}` });
+      }
+      const targetVersion = body.version ? String(body.version) : compInfo.available_version;
+      state.activeJob = {
+        job_id: 'job-1',
+        component,
+        target_version: targetVersion,
+        state: 'running',
+        progress_pct: 10,
+        message: `Downloading ${component}`,
+        started_at_unix_ms: Date.now(),
+        finished_at_unix_ms: null,
+      };
+      if (component === 'host') {
+        state.systemSlot.staged_os_version = targetVersion;
+        state.systemSlot.reboot_required = true;
+      }
+      return send(202, { job: state.activeJob });
+    }
+    const extMatch = url.pathname.match(/^\/api\/v1\/system\/extensions\/([^/]+)\/(enable|disable|rollback)$/);
+    if (req.method === 'POST' && extMatch) {
+      if (!isAuthed()) return send(401, { error: 'Unauthorized' });
+      const extName = decodeURIComponent(extMatch[1]);
+      const op = extMatch[2];
+      const ext = state.extensions.find((e) => e.name === extName);
+      if (!ext) {
+        return send(404, { error: `Unknown extension: ${extName}` });
+      }
+      if (op === 'enable') {
+        ext.enabled = true;
+        ext.merged = true;
+      } else if (op === 'disable') {
+        ext.enabled = false;
+        ext.merged = false;
+        if (extName === 'gardenwall-plugin-example') {
+          state.plugins = state.plugins.filter((p) => p.id !== 'example');
+        }
+      } else if (op === 'rollback') {
+        if (!ext.previous_version) {
+          return send(400, { error: `No previous version for ${extName}` });
+        }
+        const prev = ext.previous_version;
+        ext.previous_version = ext.version;
+        ext.version = prev;
+      }
+      return send(200, systemStatusPayload());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/system/reboot') {
+      if (!isAuthed()) return send(401, { error: 'Unauthorized' });
+      if (state.pendingConfirm && !body.force) {
+        return send(409, { error: 'Cannot reboot while commit-confirm is pending without force=true' });
+      }
+      state.rebootScheduled = { scheduled: true, delay_secs: 5, forced: Boolean(body.force) };
+      return send(200, { scheduled: true, delay_secs: 5 });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/v1/plugins') {
+      return send(200, {
+        plugins: state.plugins,
+      });
+    }
+
     return send(404, { error: 'Not found' });
   });
 
@@ -343,6 +515,7 @@ test('build.mjs compiles TypeScript modules and copies static assets with zero C
     'src/types.js',
     'src/utils.js',
     'src/api.js',
+    'src/plugins.js',
     'src/state.js',
     'src/main.js',
     'src/components/shared.js',
@@ -354,6 +527,7 @@ test('build.mjs compiles TypeScript modules and copies static assets with zero C
     'src/components/firewall.js',
     'src/components/studio.js',
     'src/components/history.js',
+    'src/components/system.js',
     'src/components/changes_drawer.js',
   ];
 
@@ -448,7 +622,11 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     const { renderAppHtml } = await import('../dist/src/main.js');
 
     const api = new GardenwallApiClient({ baseUrl: srv.baseUrl, storage: createMemoryStorage() });
-    const store = new AppStore(api);
+    const store = new AppStore(api, {
+      importer: async () => ({
+        render: () => '<div class="card">Mock Plugin</div>',
+      }),
+    });
 
     await store.refreshAll();
     let st = store.getState();
@@ -540,6 +718,236 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     const okRollback = await store.rollback(1);
     assert.equal(okRollback, true);
     assert.equal(store.getState().status.revision, 1);
+
+    store.destroy();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('System & Updates view, extension management, WS update events, and UI update banner', async () => {
+  const srv = await startMockServer({ requireAuth: false });
+  try {
+    const { GardenwallApiClient } = await import('../dist/src/api.js');
+    const { AppStore } = await import('../dist/src/state.js');
+    const { renderAppHtml } = await import('../dist/src/main.js');
+
+    const importedUrls = [];
+    const api = new GardenwallApiClient({ baseUrl: srv.baseUrl, storage: createMemoryStorage() });
+    const store = new AppStore(api, {
+      importer: async (url) => {
+        importedUrls.push(url);
+        return {
+          render: (ctx) =>
+            `<div class="card"><div class="card-header"><h2 class="card-title">${ctx.escapeHtml(ctx.manifest.name)}</h2></div></div>`,
+        };
+      },
+    });
+
+    await store.refreshAll();
+    store.setActiveTab('system');
+
+    let html = renderAppHtml(store.getState());
+    assert.match(html, /System &amp; Updates/);
+    assert.match(html, /Gardenwall OS 1\.0\.0/);
+    assert.match(html, /SLOT a/);
+    assert.match(html, /BLESS: GOOD/);
+    assert.match(html, /gardenwall-ui/);
+    assert.match(html, /Example Sysext Plugin/);
+    assert.match(html, /Headless Telemetry Extension/);
+    assert.match(html, /Stage OS Update \(1\.1\.0\)/);
+    assert.match(html, /data-nav="system"[\s\S]*?<span class="nav-count">2<\/span>/);
+    assert.equal(importedUrls.length, 1);
+    assert.equal(importedUrls[0], '/plugins/example/index.js?v=1.0.0');
+
+    // Check updates
+    const checked = await store.checkForUpdates();
+    assert.equal(checked, true);
+
+    // Apply OS update -> returns 202 running job and stages reboot_required
+    const applied = await store.applyUpdate('host', '1.1.0');
+    assert.equal(applied, true);
+    html = renderAppHtml(store.getState());
+    assert.match(html, /Active Update Job:.*host/);
+    assert.match(html, /10%/);
+
+    // Live WS update_started & update_progress update active_job progress bar in place
+    await store.handleWsEvent({
+      type: 'update_started',
+      job_id: 'job-2',
+      component: 'gardenwall-ui',
+      target_version: '1.0.1',
+    });
+    assert.equal(store.getState().systemStatus.active_job.progress_pct, 0);
+
+    await store.handleWsEvent({
+      type: 'update_progress',
+      job_id: 'job-2',
+      component: 'gardenwall-ui',
+      progress_pct: 65,
+      message: 'Verifying dm-verity image',
+    });
+    html = renderAppHtml(store.getState());
+    assert.match(html, /65%/);
+    assert.match(html, /Verifying dm-verity image/);
+
+    // Live WS ui_updated displays reload banner and dismiss hides it
+    await store.handleWsEvent({ type: 'ui_updated', version: '1.0.1' });
+    html = renderAppHtml(store.getState());
+    assert.match(html, /Web UI updated to.*v1\.0\.1/);
+    assert.match(html, /data-action="reload-ui"/);
+    store.dismissUiUpdateBanner();
+    assert.doesNotMatch(renderAppHtml(store.getState()), /data-action="reload-ui"/);
+
+    // WS update_failed & update_completed
+    await store.handleWsEvent({
+      type: 'update_failed',
+      job_id: 'job-2',
+      component: 'gardenwall-ui',
+      error: 'Signature mismatch',
+    });
+    assert.ok(store.getState().toasts.some((t) => t.level === 'error' && t.detail === 'Signature mismatch'));
+
+    await store.handleWsEvent({
+      type: 'update_completed',
+      job_id: 'job-1',
+      component: 'host',
+      version: '1.1.0',
+      requires_reboot: true,
+    });
+    html = renderAppHtml(store.getState());
+    assert.match(html, /REBOOT REQUIRED/);
+    assert.match(html, /Reboot into New Slot/);
+
+    // Rollback gardenwall-ui extension from 1.0.0 -> 0.9.0
+    const rolledBack = await store.rollbackExtension('gardenwall-ui');
+    assert.equal(rolledBack, true);
+    const uiExt = store.getState().systemStatus.extensions.find((e) => e.name === 'gardenwall-ui');
+    assert.equal(uiExt.version, '0.9.0');
+    assert.equal(uiExt.previous_version, '1.0.0');
+
+    // Disable gardenwall-plugin-example -> removes plugin from nav
+    const disabled = await store.toggleExtension('gardenwall-plugin-example', false);
+    assert.equal(disabled, true);
+    assert.equal(store.getState().loadedPlugins.example, undefined);
+    assert.doesNotMatch(renderAppHtml(store.getState()), /data-nav="plugin:example"/);
+
+    // Enable gardenwall-ui toggle test
+    const toggledOff = await store.toggleExtension('gardenwall-ui', false);
+    assert.equal(toggledOff, true);
+    assert.equal(store.getState().systemStatus.extensions.find((e) => e.name === 'gardenwall-ui').enabled, false);
+    const toggledOn = await store.toggleExtension('gardenwall-ui', true);
+    assert.equal(toggledOn, true);
+    assert.equal(store.getState().systemStatus.extensions.find((e) => e.name === 'gardenwall-ui').enabled, true);
+
+    // Reboot request succeeds
+    const rebootOk = await store.rebootSystem();
+    assert.equal(rebootOk, true);
+
+    // Pending confirm + reboot_required renders warning and blocks non-forced reboot (409)
+    const nextCfg = structuredClone(store.getState().running.config);
+    nextCfg.xdpBlocklist.push('198.18.0.0/16');
+    await store.stageConfig(nextCfg, 'Stage for reboot lock test');
+    store.setConfirmTimeoutSecs(60);
+    await store.commitCandidate();
+    store.setActiveTab('system');
+    const pendingHtml = renderAppHtml(store.getState());
+    assert.match(pendingHtml, /Commit-confirm is active!/);
+    assert.match(pendingHtml, /Force Reboot into New Slot/);
+    const blockedReboot = await store.rebootSystem(false);
+    assert.equal(blockedReboot, false);
+    const forcedReboot = await store.rebootSystem(true);
+    assert.equal(forcedReboot, true);
+    await store.confirmCommit();
+
+    store.destroy();
+  } finally {
+    await srv.close();
+  }
+});
+
+test('Dynamic plugin loader handles valid plugins, cache-busting, and invalid modules safely', async () => {
+  const srv = await startMockServer({ requireAuth: false });
+  try {
+    const { GardenwallApiClient } = await import('../dist/src/api.js');
+    const { loadPluginModule } = await import('../dist/src/plugins.js');
+    const { AppStore } = await import('../dist/src/state.js');
+    const { renderAppHtml } = await import('../dist/src/main.js');
+
+    // loadPluginModule returns null when render is missing or import throws
+    const badExport = await loadPluginModule(
+      {
+        id: 'bad',
+        name: 'Bad Plugin',
+        version: '1.0.0',
+        description: '',
+        nav_label: 'Bad',
+        ui_entry: '/plugins/bad/index.js',
+        min_api_version: null,
+        systemd_units: [],
+      },
+      async () => ({ notRender: true }),
+    );
+    assert.equal(badExport, null);
+
+    const throwingImport = await loadPluginModule(
+      {
+        id: 'broken',
+        name: 'Broken Plugin',
+        version: '1.0.0',
+        description: '',
+        nav_label: 'Broken',
+        ui_entry: '/plugins/broken/index.js',
+        min_api_version: null,
+        systemd_units: [],
+      },
+      async () => {
+        throw new Error('404 Not Found');
+      },
+    );
+    assert.equal(throwingImport, null);
+
+    // Valid plugin loads and renders in its dynamic tab
+    const api = new GardenwallApiClient({ baseUrl: srv.baseUrl, storage: createMemoryStorage() });
+    let actionTriggered = null;
+    const store = new AppStore(api, {
+      importer: async () => ({
+        render: (ctx) =>
+          `<div class="card"><div class="card-header"><h2 class="card-title">Dynamic ${ctx.escapeHtml(ctx.manifest.nav_label)}</h2></div><div class="card-body"><button data-plugin-action="ping">Ping</button></div></div>`,
+        onAction: async (ctx, action) => {
+          actionTriggered = `${ctx.manifest.id}:${action}`;
+        },
+      }),
+    });
+
+    await store.refreshAll();
+    const st = store.getState();
+    assert.ok(st.loadedPlugins.example);
+    assert.equal(st.loadedPlugins.headless, undefined);
+
+    store.setActiveTab('plugin:example');
+    const html = renderAppHtml(store.getState());
+    assert.match(html, /data-nav="plugin:example"/);
+    assert.match(html, /Dynamic Example Plugin/);
+    assert.match(html, /data-plugin-action="ping"/);
+
+    // Trigger onAction directly as mountApp does
+    await st.loadedPlugins.example.onAction(
+      {
+        manifest: st.loadedPlugins.example.manifest,
+        state: store.getState(),
+        escapeHtml: (v) => String(v),
+        notify: () => {},
+        refresh: async () => {},
+      },
+      'ping',
+      null,
+    );
+    assert.equal(actionTriggered, 'example:ping');
+
+    // extensions_refreshed WS event re-syncs system status and plugins
+    await store.handleWsEvent({ type: 'extensions_refreshed', extensions_count: 2 });
+    assert.ok(store.getState().loadedPlugins.example);
 
     store.destroy();
   } finally {

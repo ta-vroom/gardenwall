@@ -1,6 +1,7 @@
 enable gardenwall-ssh-hostkeys.service
 enable gardenwall-boot-health.service
 enable gardenwall-routerd.service
+enable systemd-sysext.service
 enable frr.service
 disable firewalld.service
 disable nftables.service
