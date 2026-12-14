@@ -50,6 +50,92 @@ pub enum BgpPolicyAction {
     Deny,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PermitRootLogin {
+    No,
+    #[default]
+    ProhibitPassword,
+    Yes,
+}
+
+impl PermitRootLogin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PermitRootLogin::No => "no",
+            PermitRootLogin::ProhibitPassword => "prohibit-password",
+            PermitRootLogin::Yes => "yes",
+        }
+    }
+}
+
+fn default_ssh_enabled() -> bool {
+    true
+}
+
+fn default_ssh_port() -> u16 {
+    2222
+}
+
+fn default_user_shell() -> String {
+    "/usr/bin/fish".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SshCfg {
+    #[serde(default = "default_ssh_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub listen_addresses: Vec<String>,
+    #[serde(default)]
+    pub permit_root_login: PermitRootLogin,
+    #[serde(default)]
+    pub password_authentication: bool,
+    #[serde(default)]
+    pub allow_users: Vec<String>,
+}
+
+impl Default for SshCfg {
+    fn default() -> Self {
+        Self {
+            enabled: default_ssh_enabled(),
+            port: default_ssh_port(),
+            listen_addresses: Vec::new(),
+            permit_root_login: PermitRootLogin::default(),
+            password_authentication: false,
+            allow_users: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UserCfg {
+    pub name: String,
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default = "default_user_shell")]
+    pub shell: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    #[serde(default)]
+    pub authorized_keys: Vec<String>,
+    #[serde(default)]
+    pub password_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SystemCfg {
+    #[serde(default)]
+    pub ssh: SshCfg,
+    #[serde(default)]
+    pub users: Vec<UserCfg>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouterConfig {
@@ -65,6 +151,8 @@ pub struct RouterConfig {
     pub default_input_policy: DefaultPolicy,
     #[serde(default)]
     pub default_forward_policy: DefaultPolicy,
+    #[serde(default)]
+    pub system: SystemCfg,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -182,6 +270,10 @@ pub struct ApplyReport {
     pub firewall_rules: usize,
     pub snat_rules: usize,
     pub bgp_neighbors: usize,
+    #[serde(default)]
+    pub users_synced: usize,
+    #[serde(default)]
+    pub ssh_port: u16,
     pub warnings: Vec<String>,
 }
 
@@ -189,6 +281,10 @@ pub struct ApplyReport {
 pub struct RenderedArtifacts {
     pub frr_conf: String,
     pub nftables_script: String,
+    #[serde(default)]
+    pub sshd_conf: String,
+    #[serde(default)]
+    pub sshd_socket_dropin: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]

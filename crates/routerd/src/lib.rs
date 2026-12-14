@@ -8,5 +8,6 @@ pub mod frr;
 pub mod git_store;
 pub mod netlink;
 pub mod nftables;
+pub mod system;
 pub mod types;
 pub mod updates;

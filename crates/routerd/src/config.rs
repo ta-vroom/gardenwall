@@ -1,6 +1,6 @@
 use crate::types::{
     parse_cidr, Action, BgpNeighborCfg, BgpPolicyAction, Chain, DefaultPolicy, FirewallRuleCfg,
-    InterfaceCfg, NatRuleCfg, Proto, RouterConfig, Zone,
+    InterfaceCfg, NatRuleCfg, Proto, RouterConfig, SystemCfg, Zone,
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -77,6 +77,16 @@ pub struct PolicyChange {
     pub after: DefaultPolicy,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SystemDiff {
+    pub changed: bool,
+    pub ssh_changed: bool,
+    pub users_added: Vec<String>,
+    pub users_removed: Vec<String>,
+    pub users_modified: Vec<String>,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigDiff {
     pub has_changes: bool,
@@ -87,6 +97,7 @@ pub struct ConfigDiff {
     pub snat_rules: ListDiff<NatRuleCfg>,
     pub default_input_policy: Option<PolicyChange>,
     pub default_forward_policy: Option<PolicyChange>,
+    pub system: SystemDiff,
     pub summary: String,
 }
 
@@ -157,6 +168,52 @@ fn check_safe_iface_ident(what: &str, s: &str) -> Result<()> {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
     {
         bail!("{what} {s:?} must match [A-Za-z0-9_.:-]{{1,32}}");
+    }
+    Ok(())
+}
+
+const ALLOWED_USER_SHELLS: &[&str] = &["/bin/bash", "/usr/bin/fish", "/bin/sh", "/sbin/nologin"];
+
+fn check_unix_username(what: &str, s: &str) -> Result<()> {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        bail!("{what} must not be empty");
+    };
+    if s.len() > 32
+        || !(first.is_ascii_lowercase() || first == '_')
+        || !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    {
+        bail!("{what} {s:?} must match [a-z_][a-z0-9_-]{{0,31}}");
+    }
+    Ok(())
+}
+
+fn check_authorized_key(user: &str, key: &str) -> Result<()> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        bail!("user {user:?} has an empty authorizedKey entry");
+    }
+    if trimmed.len() > 8192 {
+        bail!("user {user:?} authorizedKey exceeds 8192 bytes");
+    }
+    if key
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0' || c.is_ascii_control())
+    {
+        bail!("user {user:?} authorizedKey contains invalid control characters");
+    }
+    Ok(())
+}
+
+fn check_password_hash(user: &str, hash: &str) -> Result<()> {
+    if !hash.starts_with('$') || hash.len() < 16 {
+        bail!("user {user:?} passwordHash must be a valid crypt hash starting with '$'");
+    }
+    if hash
+        .chars()
+        .any(|c| c == ':' || c.is_ascii_whitespace() || c.is_ascii_control())
+    {
+        bail!("user {user:?} passwordHash contains invalid characters");
     }
     Ok(())
 }
@@ -469,6 +526,57 @@ impl RouterConfig {
             }
         }
 
+        if self.system.ssh.port == 0 {
+            bail!("system.ssh.port must be > 0");
+        }
+        for addr in &self.system.ssh.listen_addresses {
+            addr.parse::<Ipv4Addr>()
+                .with_context(|| format!("bad system.ssh.listenAddresses entry {addr:?}"))?;
+        }
+        for user in &self.system.ssh.allow_users {
+            check_unix_username("system.ssh.allowUsers entry", user)?;
+        }
+
+        let mut seen_users = BTreeSet::new();
+        let mut seen_uids = BTreeSet::new();
+        for user in &self.system.users {
+            check_unix_username("system.users[].name", &user.name)?;
+            if user.name == "root" {
+                bail!("system.users cannot manage reserved user \"root\"");
+            }
+            if !seen_users.insert(user.name.as_str()) {
+                bail!("duplicate user {:?} in system.users", user.name);
+            }
+            if let Some(uid) = user.uid {
+                if !(1000..=60000).contains(&uid) {
+                    bail!(
+                        "user {:?} uid {uid} must be in range 1000..=60000",
+                        user.name
+                    );
+                }
+                if !seen_uids.insert(uid) {
+                    bail!("duplicate uid {uid} in system.users");
+                }
+            }
+            if !ALLOWED_USER_SHELLS.contains(&user.shell.as_str()) {
+                bail!(
+                    "user {:?} shell {:?} must be one of {:?}",
+                    user.name,
+                    user.shell,
+                    ALLOWED_USER_SHELLS
+                );
+            }
+            for grp in &user.groups {
+                check_unix_username("system.users[].groups entry", grp)?;
+            }
+            for key in &user.authorized_keys {
+                check_authorized_key(&user.name, key)?;
+            }
+            if let Some(hash) = &user.password_hash {
+                check_password_hash(&user.name, hash)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -655,6 +763,75 @@ impl RouterConfig {
             out.push_str("\ndefaultForwardPolicy = \"drop\"\n");
         }
 
+        if self.system != SystemCfg::default() {
+            out.push_str("\nsystem {\n");
+            out.push_str("  ssh {\n");
+            let _ = writeln!(out, "    enabled = {}", self.system.ssh.enabled);
+            let _ = writeln!(out, "    port = {}", self.system.ssh.port);
+            if !self.system.ssh.listen_addresses.is_empty() {
+                let addrs: Vec<String> = self
+                    .system
+                    .ssh
+                    .listen_addresses
+                    .iter()
+                    .map(|a| pkl_str(a))
+                    .collect();
+                let _ = writeln!(out, "    listenAddresses = new {{ {} }}", addrs.join("; "));
+            }
+            let _ = writeln!(
+                out,
+                "    permitRootLogin = {}",
+                pkl_str(self.system.ssh.permit_root_login.as_str())
+            );
+            let _ = writeln!(
+                out,
+                "    passwordAuthentication = {}",
+                self.system.ssh.password_authentication
+            );
+            if !self.system.ssh.allow_users.is_empty() {
+                let allow: Vec<String> = self
+                    .system
+                    .ssh
+                    .allow_users
+                    .iter()
+                    .map(|u| pkl_str(u))
+                    .collect();
+                let _ = writeln!(out, "    allowUsers = new {{ {} }}", allow.join("; "));
+            }
+            out.push_str("  }\n");
+
+            if !self.system.users.is_empty() {
+                out.push_str("  users = new {\n");
+                for u in &self.system.users {
+                    out.push_str("    new {\n");
+                    let _ = writeln!(out, "      name = {}", pkl_str(&u.name));
+                    if let Some(uid) = u.uid {
+                        let _ = writeln!(out, "      uid = {uid}");
+                    }
+                    let _ = writeln!(out, "      shell = {}", pkl_str(&u.shell));
+                    if !u.groups.is_empty() {
+                        let groups: Vec<String> = u.groups.iter().map(|g| pkl_str(g)).collect();
+                        let _ = writeln!(out, "      groups = new {{ {} }}", groups.join("; "));
+                    }
+                    if !u.authorized_keys.is_empty() {
+                        let keys: Vec<String> =
+                            u.authorized_keys.iter().map(|k| pkl_str(k)).collect();
+                        let _ = writeln!(
+                            out,
+                            "      authorizedKeys = new {{ {} }}",
+                            keys.join("; ")
+                        );
+                    }
+                    if let Some(hash) = &u.password_hash {
+                        let _ = writeln!(out, "      passwordHash = {}", pkl_str(hash));
+                    }
+                    out.push_str("    }\n");
+                }
+                out.push_str("  }\n");
+            }
+            out.push_str("}\n");
+        }
+
         out
     }
 }
@@ -830,6 +1007,68 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
             None
         };
 
+    // System (SSH + users) diff
+    let ssh_changed = running.system.ssh != candidate.system.ssh;
+    let running_users: BTreeMap<&str, &crate::types::UserCfg> = running
+        .system
+        .users
+        .iter()
+        .map(|u| (u.name.as_str(), u))
+        .collect();
+    let candidate_users: BTreeMap<&str, &crate::types::UserCfg> = candidate
+        .system
+        .users
+        .iter()
+        .map(|u| (u.name.as_str(), u))
+        .collect();
+
+    let mut users_added = Vec::new();
+    let mut users_removed = Vec::new();
+    let mut users_modified = Vec::new();
+
+    for (name, after) in &candidate_users {
+        match running_users.get(name) {
+            None => users_added.push((*name).to_string()),
+            Some(before) if *before != *after => users_modified.push((*name).to_string()),
+            _ => {}
+        }
+    }
+    for name in running_users.keys() {
+        if !candidate_users.contains_key(name) {
+            users_removed.push((*name).to_string());
+        }
+    }
+
+    let system_changed = ssh_changed
+        || !users_added.is_empty()
+        || !users_removed.is_empty()
+        || !users_modified.is_empty();
+    let mut sys_parts = Vec::new();
+    if ssh_changed {
+        sys_parts.push("ssh".to_string());
+    }
+    if !users_added.is_empty() || !users_removed.is_empty() || !users_modified.is_empty() {
+        sys_parts.push(format!(
+            "users +{}/-{}/~{}",
+            users_added.len(),
+            users_removed.len(),
+            users_modified.len()
+        ));
+    }
+    let system_summary = if sys_parts.is_empty() {
+        "unchanged".to_string()
+    } else {
+        sys_parts.join(", ")
+    };
+    let system = SystemDiff {
+        changed: system_changed,
+        ssh_changed,
+        users_added,
+        users_removed,
+        users_modified,
+        summary: system_summary,
+    };
+
     let has_changes = !interfaces.added.is_empty()
         || !interfaces.removed.is_empty()
         || !interfaces.modified.is_empty()
@@ -842,7 +1081,8 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
         || !snat_rules.added.is_empty()
         || !snat_rules.removed.is_empty()
         || default_input_policy.is_some()
-        || default_forward_policy.is_some();
+        || default_forward_policy.is_some()
+        || system.changed;
 
     let mut summary_parts = Vec::new();
     if !interfaces.added.is_empty()
@@ -890,6 +1130,9 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
     if default_forward_policy.is_some() {
         summary_parts.push("default_forward_policy changed".to_string());
     }
+    if system.changed {
+        summary_parts.push(format!("system ({})", system.summary));
+    }
 
     let summary = if summary_parts.is_empty() {
         "no changes".to_string()
@@ -906,6 +1149,7 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
         snat_rules,
         default_input_policy,
         default_forward_policy,
+        system,
         summary,
     }
 }
@@ -1487,5 +1731,160 @@ firewallRules = new {
         assert_eq!(tmp_collected.len(), 2);
         assert!(tmp_collected.contains_key("router.pkl"));
         assert!(tmp_collected.contains_key("rules/fw.pkl"));
+    }
+
+    #[test]
+    fn validate_system_ssh_and_users() {
+        use crate::types::UserCfg;
+
+        let base = RouterConfig::load_from_pkl_sync(
+            config_dir().join("router.pkl"),
+            config_dir(),
+        )
+        .unwrap()
+        .0;
+
+        let valid_user = UserCfg {
+            name: "ops_admin".into(),
+            uid: Some(1001),
+            shell: "/usr/bin/fish".into(),
+            groups: vec!["wheel".into()],
+            authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest ops@host".into()],
+            password_hash: Some("$6$saltsalt$abcdefghijklmnop".into()),
+        };
+
+        let mut ok = base.clone();
+        ok.system.ssh.port = 2200;
+        ok.system.ssh.listen_addresses = vec!["10.10.0.1".into()];
+        ok.system.ssh.allow_users = vec!["ops_admin".into()];
+        ok.system.users.push(valid_user.clone());
+        ok.validate().expect("valid system config should pass");
+
+        // Reserved root user
+        let mut root_user = base.clone();
+        root_user.system.users.push(UserCfg {
+            name: "root".into(),
+            ..valid_user.clone()
+        });
+        assert!(root_user.validate().is_err());
+
+        // Duplicate username
+        let mut dup_name = base.clone();
+        dup_name.system.users.push(valid_user.clone());
+        dup_name.system.users.push(UserCfg {
+            uid: Some(1002),
+            ..valid_user.clone()
+        });
+        assert!(dup_name.validate().is_err());
+
+        // Duplicate UID
+        let mut dup_uid = base.clone();
+        dup_uid.system.users.push(valid_user.clone());
+        dup_uid.system.users.push(UserCfg {
+            name: "second".into(),
+            ..valid_user.clone()
+        });
+        assert!(dup_uid.validate().is_err());
+
+        // UID < 1000
+        let mut low_uid = base.clone();
+        low_uid.system.users.push(UserCfg {
+            uid: Some(500),
+            ..valid_user.clone()
+        });
+        assert!(low_uid.validate().is_err());
+
+        // Bad shell
+        let mut bad_shell = base.clone();
+        bad_shell.system.users.push(UserCfg {
+            shell: "/bin/zsh".into(),
+            ..valid_user.clone()
+        });
+        assert!(bad_shell.validate().is_err());
+
+        // Multiline authorized key
+        let mut bad_key = base.clone();
+        bad_key.system.users.push(UserCfg {
+            authorized_keys: vec!["ssh-ed25519 AAAA\ncommand=\"id\"".into()],
+            ..valid_user.clone()
+        });
+        assert!(bad_key.validate().is_err());
+
+        // Malformed password hash
+        let mut bad_hash = base.clone();
+        bad_hash.system.users.push(UserCfg {
+            password_hash: Some("plaintext:pass".into()),
+            ..valid_user.clone()
+        });
+        assert!(bad_hash.validate().is_err());
+
+        // Invalid listenAddress
+        let mut bad_listen = base.clone();
+        bad_listen.system.ssh.listen_addresses = vec!["not-an-ip".into()];
+        assert!(bad_listen.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn to_pkl_round_trips_system_config_and_compute_diff_tracks_system() {
+        use crate::types::{PermitRootLogin, UserCfg};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
+
+        let base = RouterConfig::load_from_pkl_sync(
+            config_dir().join("router.pkl"),
+            config_dir(),
+        )
+        .unwrap()
+        .0;
+
+        let mut cfg = base.clone();
+        cfg.system.ssh.enabled = true;
+        cfg.system.ssh.port = 22222;
+        cfg.system.ssh.listen_addresses = vec!["10.10.0.1".into()];
+        cfg.system.ssh.permit_root_login = PermitRootLogin::No;
+        cfg.system.ssh.password_authentication = true;
+        cfg.system.ssh.allow_users = vec!["admin".into(), "auditor".into()];
+        cfg.system.users = vec![
+            UserCfg {
+                name: "admin".into(),
+                uid: Some(1000),
+                shell: "/usr/bin/fish".into(),
+                groups: vec!["wheel".into()],
+                authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIadmin admin@host".into()],
+                password_hash: Some("$6$saltsalt$abcdefghijklmnop".into()),
+            },
+            UserCfg {
+                name: "auditor".into(),
+                uid: None,
+                shell: "/bin/bash".into(),
+                groups: vec![],
+                authorized_keys: vec![],
+                password_hash: None,
+            },
+        ];
+
+        let pkl = cfg.to_pkl();
+        let parsed = RouterConfig::load_from_pkl_text(&pkl, &dir)
+            .await
+            .expect("to_pkl with system config should round-trip");
+        assert_eq!(parsed, cfg);
+
+        let diff_add = compute_diff(&base, &cfg);
+        assert!(diff_add.has_changes);
+        assert!(diff_add.system.changed);
+        assert!(diff_add.system.ssh_changed);
+        assert_eq!(diff_add.system.users_added, vec!["admin", "auditor"]);
+        assert!(diff_add.system.users_removed.is_empty());
+
+        let mut cfg2 = cfg.clone();
+        cfg2.system.users[0].groups.push("adm".into());
+        cfg2.system.users.pop();
+        let diff_mod = compute_diff(&cfg, &cfg2);
+        assert!(diff_mod.system.changed);
+        assert!(!diff_mod.system.ssh_changed);
+        assert_eq!(diff_mod.system.users_modified, vec!["admin"]);
+        assert_eq!(diff_mod.system.users_removed, vec!["auditor"]);
     }
 }

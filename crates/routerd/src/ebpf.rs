@@ -341,6 +341,8 @@ impl EbpfController {
         let artifacts = RenderedArtifacts {
             frr_conf: crate::frr::render_frr_config(cfg),
             nftables_script: crate::nftables::render_nftables_script(cfg),
+            sshd_conf: crate::system::render_sshd_config(cfg),
+            sshd_socket_dropin: crate::system::render_sshd_socket_dropin(cfg),
         };
 
         Ok(DataplaneTelemetry {

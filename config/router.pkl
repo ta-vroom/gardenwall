@@ -3,9 +3,11 @@ amends "schema.pkl"
 import "interfaces.pkl" as ifaceCfg
 import "routing.pkl" as routingCfg
 import "firewall.pkl" as firewallCfg
+import "system.pkl" as systemCfg
 
 interfaces = ifaceCfg.interfaces
 routing = routingCfg.routing
 xdpBlocklist = firewallCfg.xdpBlocklist
 firewallRules = firewallCfg.firewallRules
 snatRules = firewallCfg.snatRules
+system = systemCfg.system

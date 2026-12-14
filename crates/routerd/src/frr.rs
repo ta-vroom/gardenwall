@@ -154,7 +154,7 @@ mod tests {
     use super::*;
     use crate::types::{
         BgpNeighborCfg, BgpPrefixEntryCfg, BgpPrefixListCfg, BgpRouteMapCfg, BgpRouteMapRuleCfg,
-        DefaultPolicy, InterfaceCfg, RoutingCfg, Zone,
+        DefaultPolicy, InterfaceCfg, RoutingCfg, SystemCfg, Zone,
     };
     use std::collections::BTreeMap;
 
@@ -236,6 +236,7 @@ mod tests {
             snat_rules: vec![],
             default_input_policy: DefaultPolicy::Accept,
             default_forward_policy: DefaultPolicy::Accept,
+            system: SystemCfg::default(),
         }
     }
 

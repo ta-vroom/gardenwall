@@ -1,0 +1,18 @@
+import "schema.pkl"
+
+system: schema.SystemConfig = new {
+  ssh {
+    enabled = true
+    port = 2222
+    permitRootLogin = "prohibit-password"
+    passwordAuthentication = false
+  }
+  users = new {
+    // new {
+    //   name = "admin"
+    //   shell = "/usr/bin/fish"
+    //   groups = new { "wheel" }
+    //   authorizedKeys = new { "ssh-ed25519 AAAA... admin@host" }
+    // }
+  }
+}

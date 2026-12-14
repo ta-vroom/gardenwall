@@ -1,10 +1,11 @@
 use crate::{
     ebpf::EbpfController,
     frr, netlink, nftables,
+    system::{self, SystemPaths},
     types::{
         parse_cidr, ApplyReport, BlocklistEntryStat, BoxFuture, DataplaneBackend, DataplaneMode,
         DataplaneTelemetry, FastpathIfaceStatus, PacketSimRequest, PacketSimResult,
-        RenderedArtifacts, RouterConfig, XdpStatsSnapshot,
+        PermitRootLogin, RenderedArtifacts, RouterConfig, XdpStatsSnapshot,
     },
 };
 use anyhow::{bail, Context, Result};
@@ -28,6 +29,15 @@ fn collect_config_warnings(cfg: &RouterConfig) -> Vec<String> {
             ));
         }
     }
+    if !cfg.system.ssh.enabled {
+        warnings.push("SSH access is disabled (system.ssh.enabled = false)".to_string());
+    }
+    if cfg.system.ssh.permit_root_login == PermitRootLogin::No && cfg.system.users.is_empty() {
+        warnings.push(
+            "system.ssh.permitRootLogin is \"no\" and system.users is empty; no SSH user will be able to log in"
+                .to_string(),
+        );
+    }
     warnings
 }
 
@@ -44,14 +54,17 @@ fn build_apply_report(
         firewall_rules: cfg.firewall_rules.len(),
         snat_rules: cfg.snat_rules.len(),
         bgp_neighbors: cfg.routing.neighbors.len(),
+        users_synced: cfg.system.users.len(),
+        ssh_port: cfg.system.ssh.port,
         warnings,
     }
 }
 
-/// Live Linux dataplane backed by rtnetlink, Aya XDP eBPF, nftables, and FRR.
+/// Live Linux dataplane backed by rtnetlink, Aya XDP eBPF, nftables, FRR, and system sshd/users.
 pub struct RealDataplane {
     ebpf: EbpfController,
     frr_dir: PathBuf,
+    system_paths: SystemPaths,
     last_state: Mutex<Option<(RouterConfig, BTreeMap<String, u32>)>>,
 }
 
@@ -66,6 +79,7 @@ impl RealDataplane {
         Ok(Self {
             ebpf,
             frr_dir,
+            system_paths: SystemPaths::default(),
             last_state: Mutex::new(None),
         })
     }
@@ -86,6 +100,7 @@ impl DataplaneBackend for RealDataplane {
 
             nftables::sync_nftables(cfg).await?;
             frr::sync_frr(cfg, &self.frr_dir).await?;
+            system::sync_system(cfg, &self.system_paths).await?;
 
             {
                 let mut guard = self.last_state.lock().await;
@@ -107,6 +122,8 @@ impl DataplaneBackend for RealDataplane {
         Ok(RenderedArtifacts {
             frr_conf: frr::render_frr_config(cfg),
             nftables_script: nftables::render_nftables_script(cfg),
+            sshd_conf: system::render_sshd_config(cfg),
+            sshd_socket_dropin: system::render_sshd_socket_dropin(cfg),
         })
     }
 
@@ -237,6 +254,8 @@ impl DataplaneBackend for MockDataplane {
             st.artifacts = RenderedArtifacts {
                 frr_conf: frr::render_frr_config(cfg),
                 nftables_script: nftables::render_nftables_script(cfg),
+                sshd_conf: system::render_sshd_config(cfg),
+                sshd_socket_dropin: system::render_sshd_socket_dropin(cfg),
             };
             st.applied_config = Some(cfg.clone());
 
@@ -249,6 +268,8 @@ impl DataplaneBackend for MockDataplane {
         Ok(RenderedArtifacts {
             frr_conf: frr::render_frr_config(cfg),
             nftables_script: nftables::render_nftables_script(cfg),
+            sshd_conf: system::render_sshd_config(cfg),
+            sshd_socket_dropin: system::render_sshd_socket_dropin(cfg),
         })
     }
 
@@ -427,7 +448,7 @@ impl DataplaneBackend for MockDataplane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{DefaultPolicy, InterfaceCfg, RoutingCfg, Zone};
+    use crate::types::{DefaultPolicy, InterfaceCfg, RoutingCfg, SystemCfg, Zone};
 
     fn test_config(blocklist: Vec<&str>, wan_fastpath: bool) -> RouterConfig {
         let mut interfaces = BTreeMap::new();
@@ -465,6 +486,7 @@ mod tests {
             snat_rules: vec![],
             default_input_policy: DefaultPolicy::Accept,
             default_forward_policy: DefaultPolicy::Accept,
+            system: SystemCfg::default(),
         }
     }
 

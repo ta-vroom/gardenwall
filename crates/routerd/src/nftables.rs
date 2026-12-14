@@ -114,7 +114,7 @@ pub async fn sync_nftables(cfg: &RouterConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::types::{
-        FirewallRuleCfg, InterfaceCfg, NatRuleCfg, RoutingCfg, Zone,
+        FirewallRuleCfg, InterfaceCfg, NatRuleCfg, RoutingCfg, SystemCfg, Zone,
     };
     use std::collections::BTreeMap;
 
@@ -183,6 +183,7 @@ mod tests {
             }],
             default_input_policy: DefaultPolicy::Drop,
             default_forward_policy: DefaultPolicy::Accept,
+            system: SystemCfg::default(),
         }
     }
 

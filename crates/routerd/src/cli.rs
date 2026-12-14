@@ -105,6 +105,7 @@ pub enum ValidateFormat {
     Json,
     Frr,
     Nft,
+    Ssh,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -326,6 +327,12 @@ pub fn run_validate(
         }
         ValidateFormat::Nft => {
             print!("{}", render_nft(&cfg));
+        }
+        ValidateFormat::Ssh => {
+            println!("# /etc/ssh/sshd_config.d/10-gardenwall-managed.conf");
+            print!("{}", crate::system::render_sshd_config(&cfg));
+            println!("\n# /run/systemd/system/sshd.socket.d/90-gardenwall.conf");
+            print!("{}", crate::system::render_sshd_socket_dropin(&cfg));
         }
     }
     Ok(())
@@ -577,6 +584,15 @@ mod tests {
 
     #[test]
     fn cli_parses_serve_validate_and_ctl() {
+        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
+            .unwrap();
+        match cli.command {
+            Commands::Validate(v) => {
+                assert_eq!(v.format, ValidateFormat::Ssh);
+            }
+            _ => panic!("expected validate"),
+        }
+
         let cli = Cli::try_parse_from([
             "routerd",
             "serve",
@@ -595,11 +611,29 @@ mod tests {
             _ => panic!("expected serve"),
         }
 
+        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
+            .unwrap();
+        match cli.command {
+            Commands::Validate(v) => {
+                assert_eq!(v.format, ValidateFormat::Ssh);
+            }
+            _ => panic!("expected validate"),
+        }
+
         let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "frr"])
             .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Frr);
+            }
+            _ => panic!("expected validate"),
+        }
+
+        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
+            .unwrap();
+        match cli.command {
+            Commands::Validate(v) => {
+                assert_eq!(v.format, ValidateFormat::Ssh);
             }
             _ => panic!("expected validate"),
         }
@@ -633,6 +667,15 @@ mod tests {
             _ => panic!("expected ctl"),
         }
 
+        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
+            .unwrap();
+        match cli.command {
+            Commands::Validate(v) => {
+                assert_eq!(v.format, ValidateFormat::Ssh);
+            }
+            _ => panic!("expected validate"),
+        }
+
         let cli = Cli::try_parse_from([
             "routerd",
             "ctl",
@@ -654,6 +697,15 @@ mod tests {
                 _ => panic!("expected ctl system"),
             },
             _ => panic!("expected ctl"),
+        }
+
+        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
+            .unwrap();
+        match cli.command {
+            Commands::Validate(v) => {
+                assert_eq!(v.format, ValidateFormat::Ssh);
+            }
+            _ => panic!("expected validate"),
         }
 
         let cli = Cli::try_parse_from(["routerd", "ctl", "system", "reboot", "--force"]).unwrap();
@@ -732,8 +784,17 @@ mod tests {
         .unwrap();
         run_validate(
             ValidateArgs {
-                path: pkl,
+                path: pkl.clone(),
                 format: ValidateFormat::Nft,
+            },
+            fake_frr,
+            fake_nft,
+        )
+        .unwrap();
+        run_validate(
+            ValidateArgs {
+                path: pkl,
+                format: ValidateFormat::Ssh,
             },
             fake_frr,
             fake_nft,

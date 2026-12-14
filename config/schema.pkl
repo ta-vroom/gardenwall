@@ -4,6 +4,7 @@ typealias Port = UInt16(this > 0)
 typealias IpV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"#)))
 typealias CidrV4 = String(matches(Regex(#"((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/([0-9]|[12]\d|3[0-2])"#)))
 typealias Name = String(matches(Regex(#"[A-Za-z0-9_-]{1,32}"#)))
+typealias UnixUserName = String(matches(Regex(#"[a-z_][a-z0-9_-]{0,31}"#)))
 typealias IfaceIdent = String(matches(Regex(#"[A-Za-z0-9_.:-]{1,32}"#)))
 
 class Interface {
@@ -91,8 +92,31 @@ class NatRule {
   srcCidr: CidrV4
 }
 
-interfaces: Mapping<IfaceIdent, Interface>
-routing: RoutingConfig(!interfaces.isEmpty)
+class SshConfig {
+  enabled: Boolean = true
+  port: Port = 2222
+  listenAddresses: Listing<IpV4> = new {}
+  permitRootLogin: "no" | "prohibit-password" | "yes" = "prohibit-password"
+  passwordAuthentication: Boolean = false
+  allowUsers: Listing<UnixUserName> = new {}
+}
+
+class UserConfig {
+  name: UnixUserName(this != "root")
+  uid: UInt32(this >= 1000 && this <= 60000)?
+  shell: "/bin/bash" | "/usr/bin/fish" | "/bin/sh" | "/sbin/nologin" = "/usr/bin/fish"
+  groups: Listing<UnixUserName> = new {}
+  authorizedKeys: Listing<String> = new {}
+  passwordHash: String?
+}
+
+class SystemConfig {
+  ssh: SshConfig = new {}
+  users: Listing<UserConfig>(toList().map((u) -> u.name).toSet().length == length) = new {}
+}
+
+interfaces: Mapping<IfaceIdent, Interface>(!isEmpty)
+routing: RoutingConfig
 xdpBlocklist: Listing<CidrV4> = new {}
 firewallRules: Listing<FirewallRule>(
   toList().every((r) -> r.dstPort == null || r.protocol == "tcp" || r.protocol == "udp")
@@ -102,3 +126,4 @@ snatRules: Listing<NatRule>(
 ) = new {}
 defaultInputPolicy: "accept" | "drop" = "accept"
 defaultForwardPolicy: "accept" | "drop" = "accept"
+system: SystemConfig = new {}

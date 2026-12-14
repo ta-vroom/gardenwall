@@ -803,6 +803,8 @@ pub(crate) mod tests {
                     firewall_rules: cfg.firewall_rules.len(),
                     snat_rules: cfg.snat_rules.len(),
                     bgp_neighbors: cfg.routing.neighbors.len(),
+                    users_synced: cfg.system.users.len(),
+                    ssh_port: cfg.system.ssh.port,
                     warnings: Vec::new(),
                 })
             })
@@ -815,6 +817,8 @@ pub(crate) mod tests {
                     "table inet gardenwall_filter {{ /* {} rules */ }}\n",
                     cfg.firewall_rules.len()
                 ),
+                sshd_conf: String::new(),
+                sshd_socket_dropin: String::new(),
             })
         }
 

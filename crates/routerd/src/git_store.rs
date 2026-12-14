@@ -175,6 +175,16 @@ impl GitConfigStore {
             artifacts.nftables_script.as_bytes(),
         )
         .await?;
+        tokio::fs::write(
+            self.repo_dir.join("sshd_config.conf"),
+            artifacts.sshd_conf.as_bytes(),
+        )
+        .await?;
+        tokio::fs::write(
+            self.repo_dir.join("sshd.socket.conf"),
+            artifacts.sshd_socket_dropin.as_bytes(),
+        )
+        .await?;
 
         run_git(&self.repo_dir, &["add", "-A"]).await?;
 
@@ -211,6 +221,8 @@ mod tests {
         let art1 = RenderedArtifacts {
             frr_conf: "router bgp 65001\n".into(),
             nftables_script: "table inet gardenwall_filter {}\n".into(),
+            sshd_conf: "Port 2222\n".into(),
+            sshd_socket_dropin: "[Socket]\nListenStream=\nListenStream=2222\n".into(),
         };
         let pkl1 = BTreeMap::from([
             ("router.pkl".to_string(), "amends \"schema.pkl\"\n".to_string()),
@@ -234,10 +246,14 @@ mod tests {
         assert!(files_rev1.lines().any(|l| l == "policies/bgp.pkl"));
         assert!(files_rev1.lines().any(|l| l == "frr.conf"));
         assert!(files_rev1.lines().any(|l| l == "nftables.nft"));
+        assert!(files_rev1.lines().any(|l| l == "sshd_config.conf"));
+        assert!(files_rev1.lines().any(|l| l == "sshd.socket.conf"));
 
         let art2 = RenderedArtifacts {
             frr_conf: "router bgp 65002\n".into(),
             nftables_script: "table inet gardenwall_filter {}\n".into(),
+            sshd_conf: "Port 2222\n".into(),
+            sshd_socket_dropin: "[Socket]\nListenStream=\nListenStream=2222\n".into(),
         };
         let pkl2 = BTreeMap::from([(
             "router.pkl".to_string(),
@@ -269,6 +285,8 @@ mod tests {
         let art = RenderedArtifacts {
             frr_conf: String::new(),
             nftables_script: String::new(),
+            sshd_conf: String::new(),
+            sshd_socket_dropin: String::new(),
         };
         let bad = BTreeMap::from([("../escape.pkl".to_string(), "x = 1".to_string())]);
         let err = store.record_revision(1, "bad", &bad, &art).await.unwrap_err();

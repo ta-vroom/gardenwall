@@ -5,6 +5,7 @@ export type Chain = 'input' | 'forward';
 export type DefaultPolicy = 'accept' | 'drop';
 export type BgpPolicyAction = 'permit' | 'deny';
 export type DataplaneMode = 'mock' | 'real';
+export type PermitRootLogin = 'no' | 'prohibit-password' | 'yes';
 
 export interface InterfaceCfg {
   device: string;
@@ -69,6 +70,29 @@ export interface NatRuleCfg {
   srcCidr: string;
 }
 
+export interface SshCfg {
+  enabled: boolean;
+  port: number;
+  listenAddresses: string[];
+  permitRootLogin: PermitRootLogin;
+  passwordAuthentication: boolean;
+  allowUsers: string[];
+}
+
+export interface UserCfg {
+  name: string;
+  uid?: number | null;
+  shell: string;
+  groups: string[];
+  authorizedKeys: string[];
+  passwordHash?: string | null;
+}
+
+export interface SystemCfg {
+  ssh: SshCfg;
+  users: UserCfg[];
+}
+
 export interface RouterConfig {
   interfaces: Record<string, InterfaceCfg>;
   routing: RoutingCfg;
@@ -77,6 +101,7 @@ export interface RouterConfig {
   snatRules: NatRuleCfg[];
   defaultInputPolicy?: DefaultPolicy;
   defaultForwardPolicy?: DefaultPolicy;
+  system?: SystemCfg;
 }
 
 export interface HealthResponse {
@@ -155,6 +180,8 @@ export interface DiscardCandidateResponse {
 export interface RenderedArtifacts {
   frr_conf: string;
   nftables_script: string;
+  sshd_conf?: string;
+  sshd_socket_dropin?: string;
 }
 
 export interface DiffResponse {
@@ -174,6 +201,8 @@ export interface ApplyReport {
   firewall_rules: number;
   snat_rules: number;
   bgp_neighbors: number;
+  users_synced?: number;
+  ssh_port?: number;
   warnings: string[];
 }
 
