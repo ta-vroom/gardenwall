@@ -1,0 +1,42 @@
+#!/bin/bash
+# Local-only key management. systemd-cryptenroll owns all secret prompts.
+set -euo pipefail
+fail() { echo "$*" >&2; exit 1; }
+[[ $EUID == 0 ]] || fail 'Run as root on the installed appliance.'
+dev=/dev/disk/by-partlabel/var
+pending=/var/lib/gardenwall/enroll
+[[ $(findmnt -n -o MAJ:MIN /var) == "$(lsblk -nd -o MAJ:MIN /dev/mapper/var)" && -b /dev/mapper/var ]] ||
+    fail '/var must be mounted from the unlocked Gardenwall LUKS volume.'
+mapper=$(basename "$(readlink -f /dev/mapper/var)")
+partition=$(basename "$(readlink -f "$dev")")
+[[ -b $dev && -e /sys/class/block/$mapper/slaves/$partition ]] ||
+    fail 'Unexpected backing partition.'
+cryptsetup isLuks --type luks2 "$dev" || fail 'Expected LUKS2.'
+action=${1:-}
+if [[ $action == finish ]]; then
+    [[ -f $pending ]] || fail 'No pending hardware enrollment.'
+    action=$(cat "$pending")
+fi
+case "$action" in
+    list) exec systemd-cryptenroll "$dev" ;;
+    password|recovery-key) args=("--$action") ;;
+    fido2) args=(--fido2-device=auto --fido2-with-user-presence=yes) ;;
+    tpm2|tpm2-pin)
+        [[ $(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' ') == 1 ]] ||
+            fail 'Enable Secure Boot with the Gardenwall signing certificate first.'
+        pub=/run/systemd/tpm2-pcr-public-key.pem
+        sig=/run/systemd/tpm2-pcr-signature.json
+        [[ -s $pub && -s $sig ]] || fail 'Boot a Gardenwall UKI with signed PCR policy.'
+        args=(--tpm2-device=auto --tpm2-pcrs=7 --tpm2-public-key="$pub"
+              --tpm2-public-key-pcrs=11 --tpm2-signature="$sig")
+        if [[ $action == tpm2-pin ]]; then
+            cryptsetup luksDump --dump-json-metadata "$dev" | grep 'systemd-tpm2' >/dev/null &&
+                fail 'An existing TPM slot could bypass PIN protection. Review slots first.'
+            args+=(--tpm2-with-pin=yes)
+        fi ;;
+    *) fail 'Usage: gardenwall-keys list|finish|password|recovery-key|tpm2|tpm2-pin|fido2' ;;
+esac
+systemd-cryptenroll "$dev" "${args[@]}"
+if [[ -f $pending && $(cat "$pending") == "$action" ]]; then
+    rm -- "$pending"
+fi

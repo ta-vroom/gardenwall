@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+dev=/dev/disk/by-partlabel/var
+case "$(blkid -p -o value -s TYPE "$dev")" in
+    xfs) ;;
+    crypto_LUKS)
+        metadata=$(cryptsetup luksDump --dump-json-metadata "$dev")
+        options=luks
+        case "$metadata" in
+            *systemd-tpm2*) options=luks,tpm2-device=auto,token-timeout=10s ;;
+            *systemd-fido2*) options=luks,fido2-device=auto,token-timeout=20s ;;
+        esac
+        /usr/lib/systemd/systemd-cryptsetup attach var "$dev" - "$options"
+        dev=/dev/mapper/var
+        ;;
+    *) echo 'Unsupported Gardenwall state filesystem' >&2; exit 1 ;;
+esac
+ln -sfn "$dev" /run/gardenwall-var

@@ -57,6 +57,10 @@ def payload(source, dest, tmp):
         raise ValueError("Rebuild Gardenwall with initrd console credential support")
     read("/usr/lib/systemd/system/gardenwall-shadow-label.service")
     read("/usr/lib/gardenwall/routerd-ebpf")
+    read("/usr/bin/gardenwall-keys")
+    files = subprocess.check_output(["dump.erofs", "--ls", "--path=/usr/lib/gardenwall", root])
+    if b"ssh-unlock" in files:
+        (dest / "ssh-unlock").touch()
     units = subprocess.check_output(["dump.erofs", "--ls", "--path=/usr/lib/systemd/system", root])
     if b"gardenwall-test.service" in units:
         raise ValueError("Refusing to package a VM test image")

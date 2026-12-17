@@ -1,11 +1,13 @@
 #!/usr/bin/python3
 """Interactive deployment inside the Gardenwall AlmaLinux 10 installer only."""
 import gzip
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -60,20 +62,91 @@ def disks():
     return {d["name"]: d for d in devices["blockdevices"] if eligible(d)}
 
 
-def console_password():
+@contextmanager
+def hidden_input():
     saved = termios.tcgetattr(sys.stdin)
     hidden = saved.copy()
     hidden[3] &= ~termios.ECHO
     try:
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, hidden)
-        password = input("New root console password (12+ characters): ")
-        if len(password) < 12 or password != input("\nRepeat password: "):
-            raise ValueError("Passwords must match and contain at least 12 characters")
+        yield
     finally:
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
         print()
+
+
+def prompt_password(label):
+    with hidden_input():
+        password = input(f"New {label} (12+ characters): ")
+        if len(password) < 12 or password != input("\nRepeat password: "):
+            raise ValueError("Passwords must match and contain at least 12 characters")
+    return password
+
+
+def console_password():
+    password = prompt_password("root console password")
     return subprocess.check_output(["openssl", "passwd", "-6", "-stdin"],
                                    input=password + "\n", text=True).strip()
+
+
+def encryption():
+    choices = ["password"]
+    if Path("/dev/tpmrm0").exists():
+        choices += ["tpm2", "tpm2-pin"]
+        print("TPM detected. Enable Secure Boot with your signing certificate before enrollment.")
+    devices = subprocess.run(["systemd-cryptenroll", "--fido2-device=list"],
+                             text=True, capture_output=True)
+    if devices.returncode == 0 and "/dev/hidraw" in devices.stdout:
+        choices.append("fido2")
+    if (MEDIA / "ssh-unlock").is_file():
+        choices.append("ssh")
+    choices.append("plain")
+    default = "tpm2" if "tpm2" in choices else "password"
+    print("LUKS2 /var options:", ", ".join(choices))
+    print("Hardware options require the recovery key on first boot, then gardenwall-keys finish.")
+    mode = input(f"Unlock method [{default}]: ").strip() or default
+    if mode not in choices:
+        raise ValueError("Unavailable unlock method")
+    if mode == "plain":
+        print("WARNING: persistent data will be unencrypted.")
+        return mode, None, None
+    password = prompt_password("disk passphrase") if mode in ("password", "ssh") else None
+    recovery = "-".join(secrets.token_hex(2) for _ in range(10))
+    print("Save offline. Anyone with this key can unlock the disk.")
+    print("Recovery key:", recovery)
+    with hidden_input():
+        if not secrets.compare_digest(input("Retype recovery key: "), recovery):
+            raise ValueError("Recovery key mismatch")
+    print("\033[2J\033[H\033[3J", end="")
+    return mode, recovery, password
+
+
+def format_luks(device, recovery, password):
+    # Only opaque file descriptors and disk names are visible in process listings.
+    key = recovery.encode()
+    subprocess.run(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode",
+                    "--key-file", "-", device], input=key, check=True)
+    if password:
+        with os.fdopen(os.memfd_create("gardenwall"), "wb") as secret:
+            secret.write(password.encode())
+            secret.seek(0)
+            fd = secret.fileno()
+            subprocess.run(["cryptsetup", "luksAddKey", "--key-file", "-", device,
+                            f"/proc/self/fd/{fd}"], pass_fds=(fd,), input=key, check=True)
+
+
+@contextmanager
+def state_device(device, recovery, password):
+    if recovery is None:
+        yield device
+        return
+    format_luks(device, recovery, password)
+    subprocess.run(["cryptsetup", "open", "--key-file", "-", device, "gw-install"],
+                   input=recovery.encode(), check=True)
+    try:
+        yield "/dev/mapper/gw-install"
+    finally:
+        subprocess.run(["cryptsetup", "close", "gw-install"], check=True)
 
 
 def network_config():
@@ -106,7 +179,7 @@ def verify(parts):
                 raise ValueError(f"Corrupt {name} payload")
 
 
-def provision(var, password, wan, lan):
+def provision(var, password, wan, lan, mode):
     mount = Path("/run/gardenwall-state")
     mount.mkdir(exist_ok=True)
     subprocess.run(["mkfs.xfs", "-q", "-L", "var", var], check=True)
@@ -118,6 +191,8 @@ def provision(var, password, wan, lan):
         config = state / "config"
         config.mkdir(parents=True)
         (state / "console-password").write_text(f"{password}\n")
+        if mode in ("tpm2", "tpm2-pin", "fido2"):
+            (state / "enroll").write_text(mode + "\n")
         for source in (MEDIA / "config").glob("*.pkl"):
             text = source.read_text()
             if source.name == "interfaces.pkl":
@@ -147,6 +222,7 @@ def install():
         raise ValueError("No eligible disk selected")
     wan, lan = network_config()
     password = console_password()
+    mode, recovery, passphrase = encryption()
     target = "/dev/" + name
     print("Checking all payloads before writing...")
     verify(parts)
@@ -171,8 +247,11 @@ def install():
             dst.seek(0)
             if digest(dst, part["bytes"]) != part["sha256"]:
                 raise OSError(f"Read-back verification failed on {path}")
-    provision(prefix + "8", password, wan, lan)
+    with state_device(prefix + "8", recovery, passphrase) as device:
+        provision(device, password, wan, lan, mode)
     os.sync()
+    if mode in ("tpm2", "tpm2-pin", "fido2"):
+        print("Unlock with the recovery key, then log in and run gardenwall-keys finish.")
     print("Gardenwall installed. Remove the installer after power-off and boot from the target disk.")
 
 

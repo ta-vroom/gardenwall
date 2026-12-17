@@ -19,7 +19,7 @@ jobs:
       - run: python3 scripts/tests/restart.py && bash scripts/tests/boot-health.sh
       - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping
       - run: bash scripts/tests/netns.sh
-      - run: sudo apt-get install -y fdisk && python3 -B scripts/tests/installer.py
+      - run: sudo apt-get install -y fdisk cryptsetup-bin && python3 -B scripts/tests/installer.py
   ebpf:
     runs-on: ubuntu-latest
     steps:

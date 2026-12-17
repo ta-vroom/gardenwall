@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-mkdir -p /efi /usr/lib/systemd/system/initrd.target.wants
+ssh-keygen -lf /etc/ssh/unlock_authorized_keys >/dev/null || {
+    echo "Add an SSH public key to unlock_authorized_keys before building this profile." >&2
+    exit 1
+}
+mkdir -p /usr/lib/systemd/system/initrd.target.wants
 ln -sf ../sshd-unlock.service /usr/lib/systemd/system/initrd.target.wants/

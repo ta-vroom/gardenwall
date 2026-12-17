@@ -1,7 +1,10 @@
 """Installer policy and partition layout tests. No block device access."""
+from contextlib import nullcontext
 import gzip
 import hashlib
 import json
+import secrets
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +18,30 @@ import install
 
 
 class InstallerTests(unittest.TestCase):
+    def test_encryption_requires_recovery_confirmation(self):
+        with patch.object(install, "hidden_input", return_value=nullcontext()), \
+             patch.object(install, "prompt_password", return_value="test-passphrase"), \
+             patch("builtins.input", side_effect=["password", "wrong"]), \
+             patch("builtins.print"), patch("subprocess.run") as run:
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(ValueError, "Recovery key mismatch"):
+                install.encryption()
+
+    def test_plain_does_not_run_cryptsetup(self):
+        with patch("subprocess.run") as run, install.state_device("fixture", None, None) as target:
+            self.assertEqual(target, "fixture")
+            run.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("cryptsetup"), "cryptsetup unavailable")
+    def test_luks_credentials_on_sparse_file(self):
+        with tempfile.NamedTemporaryFile() as volume:
+            volume.truncate(64 * install.MIB)
+            keys = [secrets.token_hex(20), secrets.token_hex(16)]
+            install.format_luks(volume.name, *keys)
+            for key in keys:
+                subprocess.run(["cryptsetup", "open", "--test-passphrase", "--key-file", "-",
+                                volume.name], input=key.encode(), check=True)
+
     def test_rejects_occupied_and_unsuitable_disks(self):
         blank = {"name": "nvme0n1", "size": install.MIN_BYTES, "type": "disk",
                  "rm": False, "ro": False, "mountpoints": [None], "log-sec": 512,

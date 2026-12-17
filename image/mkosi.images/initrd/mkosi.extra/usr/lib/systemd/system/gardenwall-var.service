@@ -1,0 +1,13 @@
+[Unit]
+Description=Select and unlock persistent Gardenwall storage
+DefaultDependencies=no
+Requires=sysroot.mount dev-disk-by\x2dpartlabel-var.device
+After=sysroot.mount dev-disk-by\x2dpartlabel-var.device
+Before=sysroot-var.mount initrd-switch-root.target
+# Stopping this unit before switch-root would also stop its required mount.
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=infinity
+ExecStart=/usr/libexec/gardenwall-var

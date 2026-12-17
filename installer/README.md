@@ -17,14 +17,14 @@ The output is `target/installer/gardenwall_1.0.0_installer.iso`. For custom path
 
 ## Install
 
-- Attach the ISO as virtual optical media or write it in raw image mode to a spare USB drive. Writing a USB drive replaces its contents. Boot the target in UEFI mode with Secure Boot disabled unless the firmware trusts your signing chain.
+- Attach the ISO as virtual optical media or write it in raw image mode to a spare USB drive. Writing a USB drive replaces its contents. Boot in UEFI mode. [Add your signing certificate](keys.md) before booting Gardenwall with Secure Boot.
 - Select the local keyboard/display entry or the serial entry (ttyS0, 115200 8N1). The local installer runs on virtual console 6. No network or package mirror is needed.
 - Select a **blank** fixed SATA, SCSI, virtio or NVMe disk with at least 8 GiB and 512-byte logical sectors. Disks with partitions, mounted filesystems or detected signatures are excluded. The installer never clears an existing installation for you.
 - Choose two distinct network interfaces by name and MAC, then set a root console password. The bundled configuration uses a documentation address on WAN and `10.10.0.1/24` on LAN. Configure real uplink addressing and review the firewall before connecting an untrusted network. The console API defaults to loopback.
 - Check the target name, model, serial and size. Only typing the displayed `ERASE <disk>` phrase authorizes a write. A cancellation or error powers the machine off. If a write was interrupted, inspect the disk before retrying.
 - After the success message and power-off, remove the installer and boot from disk. Log in locally and check `systemctl status gardenwall-routerd` and `routerd ctl status`.
 
-The GPT contains an EFI system partition, the original signed root, verity tree and signature with their UUIDs preserved, three matching `_empty` update partitions, and a persistent XFS `var` partition. Root slots are 2 GiB each. This installer targets the default unencrypted layout. It does not provide LUKS enrollment or an upgrade path for existing disks.
+The GPT contains an EFI system partition, the original signed root, verity tree and signature with their UUIDs preserved, three matching `_empty` update partitions, and a persistent XFS `var` partition. Root slots are 2 GiB each. Choose LUKS2 or explicitly select plain storage. See [Secure Boot and unlock keys](keys.md) before installing. There is no upgrade path for existing disks.
 
 The installed password hash is stored in the root-only file `/var/lib/gardenwall/console-password`. The initrd reapplies it to volatile `/etc` before switching to the installed system. A standalone `passwd` change lasts only until reboot. Protect the state disk and backups accordingly.
 

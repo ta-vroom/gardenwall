@@ -1,9 +1,8 @@
 [Unit]
 Description=Temporary SSH daemon for unlocking /var in initrd
 DefaultDependencies=no
-After=systemd-networkd.service efi.mount
+After=systemd-networkd.service
 Wants=systemd-networkd.service
-Requires=efi.mount
 Conflicts=initrd-switch-root.target
 Before=initrd-switch-root.target
 ConditionPathIsMountPoint=!/sysroot/var
@@ -13,6 +12,8 @@ StartLimitIntervalSec=0
 RuntimeDirectory=sshd-unlock
 RuntimeDirectoryMode=0700
 ExecStartPre=/bin/sh -c '[ -f /run/sshd-unlock/ssh_host_ed25519_key ] || /usr/bin/ssh-keygen -t ed25519 -f /run/sshd-unlock/ssh_host_ed25519_key -N "" -q'
+ExecStartPre=/usr/bin/ssh-keygen -lf /run/sshd-unlock/ssh_host_ed25519_key.pub
+StandardOutput=journal+console
 ExecStart=/usr/sbin/sshd -D -f /etc/ssh/sshd_unlock_config
 Restart=on-failure
 RestartSec=2

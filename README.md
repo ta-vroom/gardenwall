@@ -130,7 +130,7 @@ Gardenwall ships a `mkosi` build system under `image/` (use `mkosi -C image`), m
 
 ## Install with AlmaLinux Anaconda
 
-Run `just installer /path/to/AlmaLinux-10-x86_64-boot.iso 1.0.0` after building a signed image with eBPF. The [installer guide](installer/README.md) covers preparing the ISO, selecting a blank target, configuring network interfaces and testing first boot in QEMU.
+Run `just installer /path/to/AlmaLinux-10-x86_64-boot.iso 1.0.0` after building a signed image with eBPF. The [installer guide](installer/README.md) covers preparing the ISO, selecting a blank target, configuring network interfaces and testing first boot in QEMU. See [Secure Boot and LUKS key management](installer/keys.md) to add signing certificates and unlock credentials.
 
 ## License
 

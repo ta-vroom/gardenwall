@@ -106,3 +106,8 @@ installer alma_iso version="1.0.0" image_dir="image/mkosi.output":
 # Install to a disposable blank VM disk, boot it without the ISO and verify login
 installer-test iso:
     python3 -B scripts/tests/anaconda.py "{{iso}}"
+
+# Export an X.509 signer for firmware import, optionally with a signed db append.
+[positional-arguments]
+secure-boot-key certificate="image/mkosi.crt" output="target/secure-boot" *kek:
+    ./scripts/secure-boot.sh "$@"
