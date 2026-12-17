@@ -1,9 +1,8 @@
+mod transaction;
 use crate::{
     config::{compute_diff, ConfigDiff},
     git_store::GitConfigStore,
-    types::{
-        ApplyReport, DataplaneBackend, DataplaneTelemetry, RenderedArtifacts, RouterConfig,
-    },
+    types::{ApplyReport, DataplaneBackend, DataplaneTelemetry, RenderedArtifacts, RouterConfig},
 };
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -139,6 +138,10 @@ pub enum RouterEvent {
 
 #[derive(Debug, Clone)]
 pub struct CommitStatus {
+    pub drift: crate::health::Checks,
+    pub failed_stages: crate::health::Checks,
+    pub recovery_error: Option<String>,
+    pub last_applied_ms: u64,
     pub revision: u64,
     pub running: RouterConfig,
     pub candidate: Option<RouterConfig>,
@@ -164,6 +167,7 @@ pub struct CommitOutcome {
     pub apply_report: ApplyReport,
 }
 
+#[derive(Clone)]
 struct PendingConfirmState {
     revision: u64,
     deadline_unix_ms: u64,
@@ -190,6 +194,10 @@ impl PendingConfirmState {
 }
 
 struct CommitState {
+    drift: crate::health::Checks,
+    failed_stages: crate::health::Checks,
+    recovery_error: Option<String>,
+    last_applied_ms: u64,
     running: RouterConfig,
     running_pkl: String,
     running_pkl_files: BTreeMap<String, String>,
@@ -209,7 +217,11 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Clone)]
 pub struct CommitManager {
+    // Serialize writers across I/O. Readers only lock the last published state.
+    transaction: Arc<Mutex<()>>,
+    checkpoint: Option<PathBuf>,
     state: Arc<Mutex<CommitState>>,
     backend: Arc<dyn DataplaneBackend>,
     allowed_config_dir: PathBuf,
@@ -217,7 +229,10 @@ pub struct CommitManager {
     events: broadcast::Sender<RouterEvent>,
 }
 
-fn snapshot_pkl_files(allowed_config_dir: &Path, entry_pkl_source: &str) -> BTreeMap<String, String> {
+fn snapshot_pkl_files(
+    allowed_config_dir: &Path,
+    entry_pkl_source: &str,
+) -> BTreeMap<String, String> {
     let mut files = crate::config::collect_pkl_files(allowed_config_dir).unwrap_or_default();
     files.insert("router.pkl".to_string(), entry_pkl_source.to_string());
     files
@@ -244,7 +259,13 @@ impl CommitManager {
         };
         let (events, _) = broadcast::channel(128);
         Self {
+            transaction: Arc::new(Mutex::new(())),
+            checkpoint: None,
             state: Arc::new(Mutex::new(CommitState {
+                drift: Default::default(),
+                failed_stages: Default::default(),
+                recovery_error: None,
+                last_applied_ms: now_unix_ms(),
                 running: initial,
                 running_pkl: initial_pkl,
                 running_pkl_files: initial_pkl_files,
@@ -311,6 +332,24 @@ impl CommitManager {
         }
     }
 
+    pub fn with_checkpoint(mut self, path: Option<PathBuf>) -> Self {
+        self.checkpoint = path;
+        self
+    }
+
+    pub async fn monitor(&self) {
+        loop {
+            let stamp = self.state.lock().await.last_applied_ms;
+            let drift = self.backend.drift().await;
+            let mut st = self.state.lock().await;
+            if stamp == st.last_applied_ms && self.transaction.try_lock().is_ok() {
+                st.drift = drift;
+            }
+            drop(st);
+            tokio::time::sleep(Duration::from_secs(15)).await;
+        }
+    }
+
     pub fn backend(&self) -> &Arc<dyn DataplaneBackend> {
         &self.backend
     }
@@ -327,14 +366,26 @@ impl CommitManager {
         let _ = self.events.send(event);
     }
 
+    pub async fn degraded(&self) -> bool {
+        let st = self.state.lock().await;
+        st.recovery_error.is_some() || !st.drift.is_empty()
+    }
+
     pub async fn status(&self) -> CommitStatus {
         let st = self.state.lock().await;
         CommitStatus {
+            drift: st.drift.clone(),
+            failed_stages: st.failed_stages.clone(),
+            recovery_error: st.recovery_error.clone(),
+            last_applied_ms: st.last_applied_ms,
             revision: st.current_revision,
             running: st.running.clone(),
             candidate: st.candidate.as_ref().map(|(c, _, _)| c.clone()),
             has_candidate: st.candidate.is_some(),
-            pending_confirm: st.pending_confirm.as_ref().map(PendingConfirmState::to_info),
+            pending_confirm: st
+                .pending_confirm
+                .as_ref()
+                .map(PendingConfirmState::to_info),
             history_len: st.history.len(),
         }
     }
@@ -429,10 +480,7 @@ impl CommitManager {
         self.stage_parsed(cfg, source).await
     }
 
-    pub async fn stage_pkl_source(
-        &self,
-        pkl_source: &str,
-    ) -> Result<(RouterConfig, ConfigDiff)> {
+    pub async fn stage_pkl_source(&self, pkl_source: &str) -> Result<(RouterConfig, ConfigDiff)> {
         let cfg = RouterConfig::load_from_pkl_text(pkl_source, &self.allowed_config_dir).await?;
         self.stage_parsed(cfg, pkl_source.to_string()).await
     }
@@ -443,6 +491,7 @@ impl CommitManager {
         source: String,
     ) -> Result<(RouterConfig, ConfigDiff)> {
         let pkl_files = snapshot_pkl_files(&self.allowed_config_dir, &source);
+        let _writer = self.transaction.lock().await;
         let diff = {
             let mut st = self.state.lock().await;
             let diff = compute_diff(&st.running, &cfg);
@@ -457,6 +506,7 @@ impl CommitManager {
     }
 
     pub async fn discard_candidate(&self) -> Result<bool> {
+        let _writer = self.transaction.lock().await;
         let had_candidate = {
             let mut st = self.state.lock().await;
             st.candidate.take().is_some()
@@ -472,32 +522,27 @@ impl CommitManager {
         confirm_timeout: Option<Duration>,
         message: Option<String>,
     ) -> Result<CommitOutcome> {
-        let mut st = self.state.lock().await;
-        if st.pending_confirm.is_some()
-            || st.confirm_tx.as_ref().is_some_and(|tx| !tx.is_closed())
-        {
+        let _writer = self.transaction.lock().await;
+        let st = self.state.lock().await;
+        if st.pending_confirm.is_some() {
             bail!("an unconfirmed commit is pending; confirm or rollback first");
         }
-
+        if confirm_timeout.is_some_and(|d| Instant::now().checked_add(d).is_none()) {
+            bail!("confirmation timeout out of range");
+        }
         let (next, next_pkl, next_pkl_files) = st
             .candidate
-            .take()
+            .clone()
             .context("no candidate configuration staged")?;
-
-        let apply_report = match self.backend.apply(&next).await {
-            Ok(report) => report,
-            Err(err) => {
-                // Dataplane may be half-applied: converge back to running and keep candidate staged.
-                if let Err(restore_err) = self.backend.apply(&st.running).await {
-                    tracing::error!(
-                        "failed restoring running configuration after apply error: {restore_err:#}"
-                    );
-                }
-                st.candidate = Some((next, next_pkl, next_pkl_files));
-                return Err(err);
-            }
-        };
-
+        drop(st);
+        let apply_report = self
+            .apply_transaction(&next, confirm_timeout.is_none())
+            .await?;
+        let mut st = self.state.lock().await;
+        st.candidate = None;
+        st.recovery_error = None;
+        st.drift.clear();
+        st.last_applied_ms = now_unix_ms();
         let prev_revision = st.current_revision;
         let prev_config = st.running.clone();
         let prev_pkl = st.running_pkl.clone();
@@ -548,48 +593,11 @@ impl CommitManager {
             st.confirm_tx = Some(tx);
             st.pending_confirm = Some(pending_state);
 
-            let state = Arc::clone(&self.state);
-            let backend = Arc::clone(&self.backend);
-            let events = self.events.clone();
+            let manager = self.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     _ = rx => {}
-                    _ = tokio::time::sleep(timeout) => {
-                        let mut st = state.lock().await;
-                        if st.pending_confirm.as_ref().is_some_and(|p| p.timer_id == timer_id) {
-                            let pending = st.pending_confirm.take().unwrap();
-                            st.confirm_tx = None;
-                            let target = st
-                                .history
-                                .iter()
-                                .rfind(|h| h.revision == pending.rollback_to_revision)
-                                .map(|h| (h.revision, h.config.clone(), h.pkl_source.clone(), h.pkl_files.clone()))
-                                .unwrap_or((
-                                    pending.rollback_to_revision,
-                                    pending.rollback_config,
-                                    pending.rollback_pkl,
-                                    pending.rollback_pkl_files,
-                                ));
-                            match backend.apply(&target.1).await {
-                                Ok(_) => tracing::warn!(
-                                    revision = pending.revision,
-                                    rolled_back_to = target.0,
-                                    "commit-confirm expired; rolled back"
-                                ),
-                                Err(e) => tracing::error!(
-                                    "commit-confirm automatic rollback apply failed: {e:#}"
-                                ),
-                            }
-                            st.running = target.1;
-                            st.running_pkl = target.2;
-                            st.running_pkl_files = target.3;
-                            st.current_revision = target.0;
-                            let _ = events.send(RouterEvent::RolledBack {
-                                revision: target.0,
-                                reason: "timeout".to_string(),
-                            });
-                        }
-                    }
+                    _ = tokio::time::sleep_until(deadline) => manager.expire(timer_id).await,
                 }
             });
 
@@ -622,17 +630,23 @@ impl CommitManager {
     }
 
     pub async fn confirm(&self) -> Result<u64> {
+        let _writer = self.transaction.lock().await;
         let (rev, msg, cfg, pkl_files) = {
-            let mut st = self.state.lock().await;
-            let Some(tx) = st.confirm_tx.take() else {
-                bail!("no unconfirmed commit pending");
-            };
+            let st = self.state.lock().await;
             let pending = st
                 .pending_confirm
-                .take()
-                .context("no pending commit metadata")?;
-            if tx.send(()).is_err() {
-                bail!("commit-confirm rollback already triggered");
+                .clone()
+                .context("no unconfirmed commit pending")?;
+            if Instant::now() >= pending.deadline || st.recovery_error.is_some() {
+                bail!("cannot confirm expired or degraded configuration");
+            }
+            let running = st.running.clone();
+            drop(st);
+            crate::recovery::save(self.checkpoint.as_deref(), &running).await?;
+            let mut st = self.state.lock().await;
+            st.pending_confirm = None;
+            if let Some(tx) = st.confirm_tx.take() {
+                let _ = tx.send(());
             }
             let mut commit_msg = String::from("confirmed configuration change");
             let mut cfg_opt = None;
@@ -665,13 +679,15 @@ impl CommitManager {
     }
 
     pub async fn rollback(&self, target_revision: Option<u64>) -> Result<(u64, RouterConfig)> {
-        let mut st = self.state.lock().await;
-        // Cancel any pending confirm timer immediately so it cannot race or double-rollback.
-        if let Some(tx) = st.confirm_tx.take() {
-            let _ = tx.send(());
+        let _writer = self.transaction.lock().await;
+        let st = self.state.lock().await;
+        let pending = st.pending_confirm.clone();
+        if pending
+            .as_ref()
+            .is_some_and(|p| Some(p.revision) == target_revision)
+        {
+            bail!("cannot roll back to the pending revision");
         }
-        let pending = st.pending_confirm.take();
-
         let (rev, cfg, pkl, pkl_files) = match target_revision {
             Some(rev) => st
                 .history
@@ -724,25 +740,29 @@ impl CommitManager {
             }
         };
 
-        self.backend.apply(&cfg).await?;
+        drop(st);
+        self.apply_transaction(&cfg, true).await?;
+        let mut st = self.state.lock().await;
+        if let Some(tx) = st.confirm_tx.take() {
+            let _ = tx.send(());
+        }
+        st.pending_confirm = None;
+        st.recovery_error = None;
+        st.drift.clear();
+        st.last_applied_ms = now_unix_ms();
         st.running = cfg.clone();
         st.running_pkl = pkl;
         st.running_pkl_files = pkl_files.clone();
         st.current_revision = rev;
         drop(st);
 
-        if let Some(store) = &self.git_store {
-            if let Ok(artifacts) = self.backend.preview(&cfg) {
-                let _ = store
-                    .record_revision(
-                        rev,
-                        &format!("rollback to revision #{rev}"),
-                        &pkl_files,
-                        &artifacts,
-                    )
-                    .await;
-            }
-        }
+        self.record_git_for_revision(
+            rev,
+            &format!("rollback to revision #{rev}"),
+            &cfg,
+            &pkl_files,
+        )
+        .await;
 
         let _ = self.events.send(RouterEvent::RolledBack {
             revision: rev,
@@ -769,6 +789,8 @@ pub(crate) mod tests {
     pub struct TestBackend {
         pub applied: std::sync::Mutex<Vec<RouterConfig>>,
         pub fail_next_apply: std::sync::Mutex<Option<String>>,
+        pause: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+        fail_restore: std::sync::atomic::AtomicBool,
     }
 
     impl TestBackend {
@@ -776,6 +798,8 @@ pub(crate) mod tests {
             Self {
                 applied: std::sync::Mutex::new(Vec::new()),
                 fail_next_apply: std::sync::Mutex::new(None),
+                pause: Default::default(),
+                fail_restore: Default::default(),
             }
         }
 
@@ -791,8 +815,18 @@ pub(crate) mod tests {
 
         fn apply<'a>(&'a self, cfg: &'a RouterConfig) -> BoxFuture<'a, Result<ApplyReport>> {
             Box::pin(async move {
+                let pause = self.pause.lock().unwrap().take();
+                if let Some(wait) = pause {
+                    wait.await.unwrap();
+                }
                 if let Some(msg) = self.fail_next_apply.lock().unwrap().take() {
                     bail!("{msg}");
+                }
+                if self
+                    .fail_restore
+                    .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    bail!("restore failed");
                 }
                 self.applied.lock().unwrap().push(cfg.clone());
                 Ok(ApplyReport {
@@ -908,7 +942,10 @@ routing { asn = 65099; routerId = "10.10.0.1" }
             seen.push(ev);
         }
         assert!(matches!(seen[0], RouterEvent::CandidateStaged { .. }));
-        assert!(matches!(seen[1], RouterEvent::Committed { revision: 2, .. }));
+        assert!(matches!(
+            seen[1],
+            RouterEvent::Committed { revision: 2, .. }
+        ));
         assert!(matches!(seen[2], RouterEvent::Confirmed { revision: 2 }));
     }
 
@@ -1036,14 +1073,8 @@ routing { asn = 65444; routerId = "10.10.0.1" }
         let git_dir = tmp.path().join("git-history");
         let store = Arc::new(GitConfigStore::init(git_dir.clone()).await.unwrap());
 
-        let mgr = CommitManager::with_git_store(
-            base,
-            base_pkl,
-            backend,
-            config_dir(),
-            Some(store),
-        )
-        .await;
+        let mgr =
+            CommitManager::with_git_store(base, base_pkl, backend, config_dir(), Some(store)).await;
 
         let (_, history) = mgr.history().await;
         assert!(history[0].git_commit.is_some());
@@ -1071,5 +1102,129 @@ routing { asn = 65444; routerId = "10.10.0.1" }
                 "expected {expected} in git tree, got {tracked:?}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_rollbacks_keep_timer_and_retry_without_false_success() {
+        let (mut cfg, source) = load_base();
+        let backend = Arc::new(TestBackend::new());
+        let mgr = CommitManager::new(cfg.clone(), source, backend.clone(), config_dir());
+        cfg.routing.asn += 1;
+        mgr.stage_parsed(cfg.clone(), cfg.to_pkl()).await.unwrap();
+        mgr.commit(Some(Duration::from_secs(10)), None)
+            .await
+            .unwrap();
+        let mut events = mgr.subscribe_events();
+        assert!(mgr.rollback(Some(999)).await.is_err());
+        backend.set_fail_next(Some("manual failure".into()));
+        assert!(mgr.rollback(None).await.is_err());
+        assert!(mgr.status().await.pending_confirm.is_some());
+
+        backend.set_fail_next(Some("timeout failure".into()));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        let status = mgr.status().await;
+        assert_eq!(status.revision, 2);
+        assert!(status
+            .recovery_error
+            .unwrap()
+            .contains("Automatic rollback failed"));
+        assert!(events.try_recv().is_err());
+        assert!(mgr.confirm().await.is_err());
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::task::yield_now().await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(RouterEvent::RolledBack { revision: 1, .. })
+        ));
+        assert!(mgr.status().await.recovery_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_tracks_only_confirmed_changes_and_manual_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("confirmed.json");
+        let (base, source) = load_base();
+        let mgr = CommitManager::new(
+            base.clone(),
+            source,
+            Arc::new(TestBackend::new()),
+            config_dir(),
+        )
+        .with_checkpoint(Some(path.clone()));
+        crate::recovery::save(Some(&path), &base).await.unwrap();
+        let mut next = base.clone();
+        next.routing.asn += 1;
+        mgr.stage_config(next.clone()).await.unwrap();
+        mgr.commit(Some(Duration::from_secs(60)), None)
+            .await
+            .unwrap();
+        assert_eq!(crate::recovery::load(&path).unwrap().unwrap(), base);
+        mgr.confirm().await.unwrap();
+        assert_eq!(crate::recovery::load(&path).unwrap().unwrap(), next);
+        mgr.rollback(None).await.unwrap();
+        assert_eq!(crate::recovery::load(&path).unwrap().unwrap(), base);
+        mgr.stage_config(next.clone()).await.unwrap();
+        mgr.commit(None, None).await.unwrap();
+        assert_eq!(crate::recovery::load(&path).unwrap().unwrap(), next);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(crate::recovery::load(&path).is_err());
+    }
+
+    #[tokio::test]
+    async fn checkpoint_failure_keeps_pending_confirmation() {
+        let (base, source) = load_base();
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = CommitManager::new(
+            base.clone(),
+            source,
+            Arc::new(TestBackend::new()),
+            config_dir(),
+        )
+        .with_checkpoint(Some(dir.path().join("missing/config.json")));
+        mgr.stage_config(base).await.unwrap();
+        mgr.commit(Some(Duration::from_secs(60)), None)
+            .await
+            .unwrap();
+        assert!(mgr.confirm().await.is_err());
+        assert!(mgr.status().await.pending_confirm.is_some());
+    }
+
+    #[tokio::test]
+    async fn readers_see_last_published_revision_during_apply() {
+        let (base, source) = load_base();
+        let backend = Arc::new(TestBackend::new());
+        let mgr = CommitManager::new(base.clone(), source, backend.clone(), config_dir());
+        mgr.stage_config(base).await.unwrap();
+        let (release, pause) = oneshot::channel();
+        *backend.pause.lock().unwrap() = Some(pause);
+        let writer = mgr.clone();
+        let task = tokio::spawn(async move { writer.commit(None, None).await });
+        tokio::task::yield_now().await;
+        assert!(backend.pause.lock().unwrap().is_none());
+        let status = tokio::time::timeout(Duration::from_secs(1), mgr.status())
+            .await
+            .unwrap();
+        assert_eq!(status.revision, 1);
+        assert!(status.has_candidate);
+        release.send(()).unwrap();
+        assert_eq!(task.await.unwrap().unwrap().revision, 2);
+    }
+
+    #[tokio::test]
+    async fn failed_restoration_marks_degraded_until_reapplied() {
+        let (base, source) = load_base();
+        let backend = Arc::new(TestBackend::new());
+        let mgr = CommitManager::new(base.clone(), source, backend.clone(), config_dir());
+        mgr.stage_config(base).await.unwrap();
+        backend.set_fail_next(Some("apply failure".into()));
+        backend
+            .fail_restore
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(mgr.commit(None, None).await.is_err());
+        assert!(mgr.degraded().await);
+        assert!(mgr.status().await.has_candidate);
+        mgr.commit(None, None).await.unwrap();
+        assert!(!mgr.degraded().await);
     }
 }

@@ -343,8 +343,17 @@ pub struct PacketSimResult {
 
 pub trait DataplaneBackend: Send + Sync {
     fn mode(&self) -> DataplaneMode;
+    fn stages(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+    fn drift(&self) -> BoxFuture<'_, BTreeMap<String, String>> {
+        Box::pin(async { BTreeMap::new() })
+    }
     fn apply<'a>(&'a self, cfg: &'a RouterConfig) -> BoxFuture<'a, Result<ApplyReport>>;
     fn preview(&self, cfg: &RouterConfig) -> Result<RenderedArtifacts>;
     fn telemetry<'a>(&'a self) -> BoxFuture<'a, Result<DataplaneTelemetry>>;
-    fn simulate_packet<'a>(&'a self, req: PacketSimRequest) -> BoxFuture<'a, Result<PacketSimResult>>;
+    fn simulate_packet<'a>(
+        &'a self,
+        req: PacketSimRequest,
+    ) -> BoxFuture<'a, Result<PacketSimResult>>;
 }

@@ -69,7 +69,26 @@ cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 confirm
 cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 history
 ```
 
+## Applying and recovering configuration
+
+Easy mode starts a 60-second confirmation timer. Check connectivity from a second session before confirming. Advanced mode lets you change the timeout or commit immediately. API clients must supply `confirm_timeout_secs` to request a timer.
+
+The installed image seeds `/var/lib/gardenwall/confirmed.json` on first boot. A confirmed commit, immediate commit or successful manual rollback replaces that file atomically. A restart during a pending change restores the previous checkpoint. Protect it like the original configuration because it can contain account data. The Git repository holds a separate audit log. Revision numbers and interactive rollback history restart with the daemon.
+
+For standalone deployments, pass `--checkpoint PATH` to opt in. Create the parent directory first. Startup validates the saved configuration and stops if it is invalid. Restore a trusted backup while the daemon is stopped. Once a checkpoint exists it takes precedence over `--config`. Stage edits to the original Pkl files through the CLI or API. The recovered editor source is regenerated from the saved values, so comments and imports may differ.
+
+When a timed rollback fails the console reports degraded status and retries every five seconds. Confirmations are blocked after expiry. For other application failures routerd attempts to reapply the running configuration. If that fails, check `journalctl -u gardenwall-routerd` and explicitly reapply a known good revision. Linux subsystem changes can take effect independently.
+
+The System tab shows the latest apply stages, failed stages and last successful application time. About every 15 seconds the live backend checks link state, VRF membership, IPv4 addresses, managed nftables tables, XDP maps and generated FRR and SSH files. File checks do not establish BGP session health or SSH reachability. The API publishes these results at `/api/v1/status` and reports `degraded` at `/api/v1/health` during drift or failed recovery.
+
 ## Testing & Linting
+
+Run `just verify` for formatting, lint, Rust and UI tests, eBPF host checks and integration checks. The latter require Linux user and network namespaces, Python 3, curl, iproute2, nftables and ping. The network test exits if isolation fails. The boot test stubs host commands and never schedules a real reboot.
+
+Run `just vm-test` for a separate mkosi test image under `target/gardenwall-test`. It requires the image build dependencies below, QEMU, OVMF, zstd, systemd-repart, xfsprogs and the kernel eBPF object or its build tools. It uses a root-only Unix socket, exercises timed rollback and a service restart, then powers off. Keep this test image out of deployment. Use `just vm` for the interactive VM. It keeps a separate 512 MiB XFS state disk for each version. Setting `VM_RESET=1` replaces the writable OS disk, the state disk and UEFI variables.
+
+Individual checks can also run independently.
+
 
 ```bash
 cargo test --offline --workspace
@@ -82,16 +101,16 @@ node ui/build.mjs && node --test ui/test/ui.test.mjs
 
 - **Build kernel XDP bytecode:** `routerd-ebpf` is excluded from default workspace builds because it requires `bpf-linker` and nightly `rust-src`. On a host with both installed, build the eBPF object or enable `--features embed-ebpf`.
 - **Pin both maps and XDP links:** `EbpfController` pins maps and XDP `FdLink` handles under `--bpf-pin-path` (default `/sys/fs/bpf/gardenwall`) so restarts do not drop XDP attachments.
-- **Pkl evaluation security:** `pklr` is compiled with `default-features = false, features = ["native-io"]` (no `http` feature) so policies cannot fetch remote modules. Keep `--config-dir` (default `/etc/gardenwall` in production) root-owned; `RouterConfig` canonicalizes paths and rejects traversal outside `--config-dir`.
+- **Pkl evaluation security:** `pklr` is compiled with `default-features = false, features = ["native-io"]` (no `http` feature) so policies cannot fetch remote modules. Keep `--config-dir` (`/var/lib/gardenwall/config` on the image) root-owned; `RouterConfig` canonicalizes paths and rejects traversal outside `--config-dir`.
 - **API authentication & binding:** Mutating routes (`POST/DELETE /api/v1/candidate`, `POST /api/v1/commit`, `POST /api/v1/confirm`, `POST /api/v1/rollback`) require `Authorization: Bearer <token>` whenever `--no-auth` is not set. Prefer `--unix-socket /run/gardenwall/routerd.sock` or binding `--bind` to a dedicated `mgmt`-zone address.
 - **IPv4 forwarding & BGP policies:** Ensure `net.ipv4.ip_forward=1` is enabled on the router host, and configure `prefixLists` / `routeMaps` on eBGP neighbors before peering with transit upstreams.
 
 ## OS Image Build (`mkosi`)
 
-Gardenwall ships a `mkosi` build system under `mkosi/` (auto-discovered by `mkosi` from the repo root), modeled after `dmfl-node` and inheriting from the [`iota`](mkosi/iota/) AlmaLinux 10 base image:
+Gardenwall ships a `mkosi` build system under `image/` (use `mkosi -C image`), modeled after `dmfl-node` and inheriting from the [`iota`](image/iota/) AlmaLinux 10 base image:
 
-- **Immutable A/B layout:** Read-only `erofs` + signed `dm-verity` root slots (`ROOT_SLOT_SIZE_MIB=2048` in `mkosi/mkosi.slot-size.conf`), Unified Kernel Images (`systemd-boot`), and `systemd-sysupdate` transfers in `mkosi/mkosi.extra/usr/lib/sysupdate.d/` (point `Path=` to your release artifact URL).
-- **Stateless `/etc`, persistent `/var`:** Custom `initrd` (`mkosi/mkosi.images/initrd/`) mounts `/sysroot/var` (`PARTLABEL=var`) and overlays a volatile `tmpfs` over `/sysroot/etc`, binding persistent `/var/lib/iota/machine-id` and `/var/lib/credstore.encrypted`.
+- **Immutable A/B layout:** Read-only `erofs` + signed `dm-verity` root slots (`ROOT_SLOT_SIZE_MIB=2048` in `image/mkosi.slot-size.conf`), Unified Kernel Images (`systemd-boot`), and `systemd-sysupdate` transfers in `image/mkosi.extra/usr/lib/sysupdate.d/` (point `Path=` to your release artifact URL).
+- **Stateless `/etc`, persistent `/var`:** Custom `initrd` (`image/mkosi.images/initrd/`) mounts `/sysroot/var` (`PARTLABEL=var`) and overlays a volatile `tmpfs` over `/sysroot/etc`, binding persistent `/var/lib/iota/machine-id` and `/var/lib/credstore.encrypted`.
 - **Router runtime wiring:** `gardenwall-routerd.service` runs `/usr/libexec/gardenwall-routerd-launch`, seeding `/var/lib/gardenwall/config` from `/usr/share/gardenwall/config/*.pkl` on first boot, maintaining git history in `/var/lib/gardenwall/history`, managing `nftables` directly (`firewalld` is removed), and reloading `frr.service` (`bgpd` + `staticd` enabled in `/etc/frr/daemons`). Optional overrides can be placed in `/var/lib/gardenwall/routerd.env` (`GARDENWALL_AUTH_TOKEN`, `ROUTERD_BIND`, `ROUTERD_UNIX_SOCKET`, `ROUTERD_MOCK`, `ROUTERD_EXTRA_ARGS`).
 - **Health gate & SSH:** `gardenwall-boot-health.service` checks SSH, `nft list ruleset`, default route, and outbound connectivity before `boot-complete.target` blesses an unblessed A/B slot. SSH listens on port `2222` with persistent host keys in `/var/lib/ssh`.
 
@@ -102,12 +121,16 @@ Gardenwall ships a `mkosi` build system under `mkosi/` (auto-discovered by `mkos
    rustup target add x86_64-unknown-linux-musl
    ```
    (On an AlmaLinux 10 host without musl, set `GARDENWALL_ALLOW_HOST_GLIBC=1`.)
-2. Stage artifacts (`routerd`, `ui/dist`, `config/*.pkl`, and optional `routerd-ebpf` into `mkosi/.mkosi.stage/`) and build the image:
+2. Stage artifacts (`routerd`, `ui/dist`, `config/*.pkl`, and optional `routerd-ebpf` into `image/.mkosi.stage/`) and build the image:
    ```bash
    just build-image
    # Or with an explicit version or optional SSH-unlocked LUKS /var profile:
    just build-image 1.0.0 --profile=ssh-var-luks
    ```
+
+## Install with AlmaLinux Anaconda
+
+Run `just installer /path/to/AlmaLinux-10-x86_64-boot.iso 1.0.0` after building a signed image with eBPF. The [installer guide](installer/README.md) covers preparing the ISO, selecting a blank target, configuring network interfaces and testing first boot in QEMU.
 
 ## License
 

@@ -28,7 +28,11 @@ pub fn render_nftables_script(cfg: &RouterConfig) -> String {
             .get(&n.outbound_interface)
             .map(|iface| iface.device.as_str())
             .unwrap_or(n.outbound_interface.as_str());
-        let _ = writeln!(s, "  ip saddr {} oifname \"{}\" masquerade", n.src_cidr, dev);
+        let _ = writeln!(
+            s,
+            "  ip saddr {} oifname \"{}\" masquerade",
+            n.src_cidr, dev
+        );
     }
     s.push_str(" }\n}\n");
 
@@ -49,7 +53,11 @@ pub fn render_nftables_script(cfg: &RouterConfig) -> String {
             s.push_str("  iifname \"lo\" accept\n");
         }
 
-        for r in cfg.firewall_rules.iter().filter(|r| r.chain == chain_variant) {
+        for r in cfg
+            .firewall_rules
+            .iter()
+            .filter(|r| r.chain == chain_variant)
+        {
             let proto = match (r.protocol, r.dst_port) {
                 (Proto::Any, _) => String::new(),
                 (Proto::Icmp, _) => "meta l4proto icmp ".to_string(),
@@ -77,8 +85,13 @@ pub fn render_nftables_script(cfg: &RouterConfig) -> String {
 
 /// Apply the rendered nftables script atomically via `nft -f -`.
 pub async fn sync_nftables(cfg: &RouterConfig) -> Result<()> {
+    run_nft(cfg, false).await
+}
+
+pub async fn run_nft(cfg: &RouterConfig, check: bool) -> Result<()> {
     let script = render_nftables_script(cfg);
     let mut child = Command::new("nft")
+        .args(check.then_some("--check"))
         .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -113,9 +126,7 @@ pub async fn sync_nftables(cfg: &RouterConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{
-        FirewallRuleCfg, InterfaceCfg, NatRuleCfg, RoutingCfg, SystemCfg, Zone,
-    };
+    use crate::types::{FirewallRuleCfg, InterfaceCfg, NatRuleCfg, RoutingCfg, SystemCfg, Zone};
     use std::collections::BTreeMap;
 
     fn sample_config() -> RouterConfig {
@@ -203,17 +214,13 @@ mod tests {
         assert!(script.contains("  ct state established,related accept\n"));
         assert!(script.contains("  ct state invalid drop\n"));
         assert!(script.contains("  iifname \"lo\" accept\n"));
-        assert!(script.contains(
-            "  ip saddr 10.10.0.0/24 tcp dport 22 accept comment \"allow-mgmt-ssh\"\n"
-        ));
-        assert!(script.contains(
-            "  ip saddr 0.0.0.0/0 meta l4proto icmp accept comment \"allow-icmp\"\n"
-        ));
+        assert!(script
+            .contains("  ip saddr 10.10.0.0/24 tcp dport 22 accept comment \"allow-mgmt-ssh\"\n"));
+        assert!(script
+            .contains("  ip saddr 0.0.0.0/0 meta l4proto icmp accept comment \"allow-icmp\"\n"));
         // Forward chain has policy accept and does not repeat iifname "lo".
         assert!(script.contains("type filter hook forward priority filter; policy accept;\n"));
-        assert!(script.contains(
-            "  ip saddr 192.0.2.0/24 drop comment \"drop-bad-fwd\"\n"
-        ));
+        assert!(script.contains("  ip saddr 192.0.2.0/24 drop comment \"drop-bad-fwd\"\n"));
         assert_eq!(script.matches("iifname \"lo\" accept").count(), 1);
     }
 }

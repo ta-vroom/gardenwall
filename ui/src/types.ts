@@ -118,6 +118,11 @@ export interface PendingConfirmInfo {
 }
 
 export interface StatusResponse {
+  recovery_error?: string | null;
+  last_applied_ms?: number;
+  stages?: Record<string, string>;
+  failed_stages?: Record<string, string>;
+  drift?: Record<string, string>;
   mode: DataplaneMode | string;
   auth_required: boolean;
   revision: number;

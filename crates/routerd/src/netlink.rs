@@ -73,7 +73,11 @@ fn parse_link(msg: &LinkMessage) -> Option<(String, LinkSnapshot)> {
 async fn fetch_links(handle: &Handle) -> Result<BTreeMap<String, LinkSnapshot>> {
     let mut links = BTreeMap::new();
     let mut stream = handle.link().get().execute();
-    while let Some(msg) = stream.try_next().await.context("netlink link dump failed")? {
+    while let Some(msg) = stream
+        .try_next()
+        .await
+        .context("netlink link dump failed")?
+    {
         if let Some((name, snap)) = parse_link(&msg) {
             links.insert(name, snap);
         }
@@ -139,8 +143,7 @@ pub async fn check_ip_forward() -> bool {
 /// Reconcile VRF master devices, interface enslavement, link state, and IPv4 addresses via rtnetlink.
 /// Returns a mapping of Linux device name -> interface index (`ifindex`).
 pub async fn reconcile_interfaces(cfg: &RouterConfig) -> Result<BTreeMap<String, u32>> {
-    let (connection, handle, _) =
-        new_connection().context("failed to open rtnetlink socket")?;
+    let (connection, handle, _) = new_connection().context("failed to open rtnetlink socket")?;
     let conn_task = tokio::spawn(connection);
 
     let result = reconcile_with_handle(&handle, cfg).await;
@@ -308,9 +311,7 @@ async fn reconcile_with_handle(
                 .add(ifindex, IpAddr::V4(*ip), *prefix_len)
                 .execute()
                 .await
-                .with_context(|| {
-                    format!("failed to add {ip}/{prefix_len} to {}", iface.device)
-                })?;
+                .with_context(|| format!("failed to add {ip}/{prefix_len} to {}", iface.device))?;
         }
 
         for stale in stale_msgs {
@@ -327,4 +328,47 @@ async fn reconcile_with_handle(
     check_ip_forward().await;
 
     Ok(ifindex_map)
+}
+
+pub async fn check_interfaces(cfg: &RouterConfig) -> Result<()> {
+    let (connection, handle, _) = new_connection()?;
+    let task = tokio::spawn(connection);
+    let result = async {
+        let links = fetch_links(&handle).await?;
+        for iface in cfg.interfaces.values() {
+            let name = &iface.device;
+            let link = links.get(name).with_context(|| format!("{name} missing"))?;
+            let master = iface
+                .vrf
+                .as_ref()
+                .map(|v| links.get(v).map(|l| l.ifindex).context("VRF missing"))
+                .transpose()?;
+            if !link.is_up || link.master != master {
+                bail!("{name} link state or VRF differs");
+            }
+            let mut addresses = handle
+                .address()
+                .get()
+                .set_link_index_filter(link.ifindex)
+                .execute();
+            let mut actual = BTreeSet::new();
+            while let Some(msg) = addresses.try_next().await? {
+                if let Some(addr) = extract_ipv4_addr(&msg) {
+                    actual.insert(addr);
+                }
+            }
+            let wanted = iface
+                .addresses
+                .iter()
+                .map(|a| parse_interface_cidr(a))
+                .collect::<Result<BTreeSet<_>>>()?;
+            if wanted != actual {
+                bail!("{name} IPv4 addresses differ");
+            }
+        }
+        Ok(())
+    }
+    .await;
+    task.abort();
+    result
 }

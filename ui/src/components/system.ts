@@ -82,6 +82,15 @@ export function renderSystem(state: AppState): string {
 
   return `
     ${renderActiveJobCard(activeJob)}
+    <div class="card">
+      <div class="card-header"><h2 class="card-title">Dataplane health</h2></div>
+      <div class="card-body">
+        Last successful apply ${state.status?.last_applied_ms ? escapeHtml(formatTimestamp(state.status.last_applied_ms)) : 'unavailable'}
+        ${[['Latest attempt', state.status?.stages], ['Last failed transaction', state.status?.failed_stages], ['Drift', state.status?.drift]].map(([title, checks]) =>
+          checks && Object.keys(checks).length ? `<h3>${escapeHtml(title)}</h3><div class="kv-grid">${Object.entries(checks).map(([name, result]) =>
+            `<div class="kv-item"><div class="kv-label">${escapeHtml(name)}</div><div class="kv-value">${escapeHtml(result)}</div></div>`).join('')}</div>` : '').join('')}
+      </div>
+    </div>
 
     <div class="card">
       <div class="card-header">

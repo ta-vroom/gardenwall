@@ -585,7 +585,7 @@ export function mountApp(root: HTMLElement): () => void {
         void store.commitCandidate();
         break;
       case 'easy-apply':
-        void store.applyChangesImmediate();
+        void store.commitCandidate(60);
         break;
       case 'confirm-commit':
         void store.confirmCommit();

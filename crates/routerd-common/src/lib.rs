@@ -105,7 +105,10 @@ mod tests {
         assert_eq!(offset_of!(PolicyAction, _pad), 4);
         assert_eq!(offset_of!(PolicyAction, hit_count), 8);
         // Ensure no implicit padding gaps in PolicyAction.
-        assert_eq!(size_of::<u32>() + size_of::<u32>() + size_of::<u64>(), size_of::<PolicyAction>());
+        assert_eq!(
+            size_of::<u32>() + size_of::<u32>() + size_of::<u64>(),
+            size_of::<PolicyAction>()
+        );
 
         assert_eq!(size_of::<XdpStats>(), 48);
         assert_eq!(align_of::<XdpStats>(), 8);
@@ -163,8 +166,8 @@ mod tests {
     #[test]
     fn incremental_checksum_multi_hop_chain() {
         let mut hdr = [
-            0x45, 0x00, 0x00, 0x54, 0xab, 0xcd, 0x40, 0x00, 64, 1, 0x00, 0x00, 192, 0, 2, 10,
-            198, 51, 100, 20,
+            0x45, 0x00, 0x00, 0x54, 0xab, 0xcd, 0x40, 0x00, 64, 1, 0x00, 0x00, 192, 0, 2, 10, 198,
+            51, 100, 20,
         ];
         let initial_cksum = rfc1071_ipv4_checksum(&hdr);
         hdr[10] = initial_cksum[0];
@@ -188,8 +191,8 @@ mod tests {
     #[test]
     fn incremental_checksum_edge_values() {
         let mut hdr = [
-            0x45, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 64, 17, 0x00, 0x00, 192, 0, 2, 1,
-            198, 51, 100, 1,
+            0x45, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 64, 17, 0x00, 0x00, 192, 0, 2, 1, 198,
+            51, 100, 1,
         ];
         for id in [0x0000u16, 0xFEFF, 0xFF00, 0xFF34, 0xFFFF, 0x00FF, 0x0100] {
             let [b0, b1] = id.to_be_bytes();

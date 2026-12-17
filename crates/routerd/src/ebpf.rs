@@ -53,7 +53,8 @@ impl EbpfController {
             .context("eBPF object missing XDP program 'router_xdp'")?
             .try_into()
             .context("'router_xdp' is not an XDP program")?;
-        prog.load().context("failed to load 'router_xdp' into kernel")?;
+        prog.load()
+            .context("failed to load 'router_xdp' into kernel")?;
 
         Ok(Self {
             bpf: Mutex::new(bpf),
@@ -138,9 +139,10 @@ impl EbpfController {
                     tracing::warn!(
                         "XDP driver-mode attach failed on {dev} ({drv_err}); falling back to SKB mode"
                     );
-                    prog.attach(dev_cstr.as_c_str(), XdpMode::Skb).with_context(|| {
-                        format!("failed to attach router_xdp to {dev} in SKB mode")
-                    })?
+                    prog.attach(dev_cstr.as_c_str(), XdpMode::Skb)
+                        .with_context(|| {
+                            format!("failed to attach router_xdp to {dev} in SKB mode")
+                        })?
                 }
             };
 
@@ -170,11 +172,7 @@ impl EbpfController {
     }
 
     /// Diff-sync `XDP_BLOCKLIST` (insert missing before removing stale) and `FASTPATH_IFACES`.
-    pub fn sync_maps(
-        &self,
-        cfg: &RouterConfig,
-        ifindex_map: &BTreeMap<String, u32>,
-    ) -> Result<()> {
+    pub fn sync_maps(&self, cfg: &RouterConfig, ifindex_map: &BTreeMap<String, u32>) -> Result<()> {
         let mut bpf = self
             .bpf
             .lock()
@@ -240,10 +238,7 @@ impl EbpfController {
             for iface in cfg.interfaces.values() {
                 if iface.fast_path {
                     let idx = *ifindex_map.get(&iface.device).with_context(|| {
-                        format!(
-                            "missing ifindex for fast-path device {:?}",
-                            iface.device
-                        )
+                        format!("missing ifindex for fast-path device {:?}", iface.device)
                     })?;
                     want_fp.insert(idx);
                 }

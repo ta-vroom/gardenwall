@@ -44,11 +44,9 @@ async fn main() -> Result<()> {
                         )),
                     )
                 };
-            run_serve_with_updates(args, backend, update_backend).await
+            run_serve_with_updates(*args, backend, update_backend).await
         }
-        Commands::Validate(args) => {
-            run_validate(args, render_frr_config, render_nftables_script)
-        }
+        Commands::Validate(args) => run_validate(args, render_frr_config, render_nftables_script),
         Commands::Ctl(args) => run_ctl(args).await,
     }
 }

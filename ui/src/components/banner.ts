@@ -40,7 +40,7 @@ export function renderApplyBanner(state: AppState): string {
       <div class="apply-banner-info">
         <span class="badge badge-wan">UNAPPLIED CHANGES</span>
         <span>
-          <strong>${escapeHtml(pendingCount)}</strong> saved ${pendingCount === 1 ? 'change' : 'changes'} pending — click <strong>Apply Changes</strong> to make ${pendingCount === 1 ? 'it' : 'them'} live.
+          <strong>${escapeHtml(pendingCount)}</strong> saved ${pendingCount === 1 ? 'change' : 'changes'} pending — click <strong>Apply Changes</strong> to make ${pendingCount === 1 ? 'it' : 'them'} live. Confirm within 60 seconds to keep changes.
         </span>
       </div>
       <div class="apply-banner-actions">
@@ -60,12 +60,19 @@ export function renderApplyBanner(state: AppState): string {
 
 export function renderConfirmBanner(state: AppState): string {
   const pending = state.status?.pending_confirm;
-  if (!pending) return '';
+  const error = state.status?.recovery_error;
+  const drift = Object.entries(state.status?.drift ?? {});
+  const warning = error || drift.length
+    ? `<div class="confirm-banner" role="alert"><strong>Dataplane warning</strong>
+       <span>${escapeHtml(error || drift.map(([key, value]) => key + ' — ' + value).join(', '))}</span></div>`
+    : '';
+  if (!pending) return warning;
 
   const secs = state.pendingRemainingSecs ?? pending.remaining_secs;
   const formatted = formatCountdown(secs);
 
   return `
+    ${warning}
     <div class="confirm-banner" role="alert" aria-live="polite">
       <div class="confirm-banner-info">
         <span class="badge badge-wan">COMMIT-CONFIRM ACTIVE</span>
@@ -76,7 +83,7 @@ export function renderConfirmBanner(state: AppState): string {
         </span>
       </div>
       <div class="confirm-banner-actions">
-        <button type="button" class="btn btn-success" data-action="confirm-commit" ${state.studioBusy ? 'disabled' : ''}>
+        <button type="button" class="btn btn-success" data-action="confirm-commit" ${state.studioBusy || error || secs <= 0 ? 'disabled' : ''}>
           Confirm Commit
         </button>
         <button type="button" class="btn btn-danger" data-action="rollback-now" ${state.studioBusy ? 'disabled' : ''}>

@@ -1,3 +1,4 @@
+enable gardenwall-shadow-label.service
 enable gardenwall-ssh-hostkeys.service
 enable gardenwall-boot-health.service
 enable gardenwall-routerd.service

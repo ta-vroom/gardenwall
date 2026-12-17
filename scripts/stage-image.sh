@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-STAGE_DIR="$ROOT_DIR/image/.mkosi.stage"
+STAGE_DIR="${GARDENWALL_IMAGE_DIR:-$ROOT_DIR/image}/.mkosi.stage"
 TARGET="${GARDENWALL_RUST_TARGET:-x86_64-unknown-linux-musl}"
 ALLOW_HOST_GLIBC="${GARDENWALL_ALLOW_HOST_GLIBC:-0}"
 REQUIRE_EBPF="${GARDENWALL_REQUIRE_EBPF:-0}"
@@ -41,7 +41,7 @@ if [ -n "$EBPF_OBJ" ]; then
 elif command -v bpf-linker >/dev/null 2>&1; then
     echo "==> Building routerd-ebpf (bpfel-unknown-none, release)"
     cargo +nightly build --manifest-path "$ROOT_DIR/crates/routerd-ebpf/Cargo.toml" \
-        --offline --release -Z build-std=core
+        --offline --release --target bpfel-unknown-none -Z build-std=core
     EBPF_OBJ="$DEFAULT_EBPF_OBJ"
 elif [ -f "$DEFAULT_EBPF_OBJ" ]; then
     echo "==> Using existing eBPF object at $DEFAULT_EBPF_OBJ"

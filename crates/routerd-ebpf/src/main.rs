@@ -1,4 +1,6 @@
 #![no_std]
+#![cfg_attr(target_arch = "bpf", feature(core_intrinsics))]
+#![cfg_attr(target_arch = "bpf", allow(internal_features))]
 #![no_main]
 
 use aya_ebpf::{
@@ -11,7 +13,7 @@ use aya_ebpf::{
 use core::{
     mem,
     ptr::{addr_of, read_unaligned},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::AtomicU64,
 };
 use network_types::{
     eth::{EthHdr, EtherType},
@@ -37,10 +39,22 @@ impl VlanHdr {
     const LEN: usize = mem::size_of::<Self>();
 }
 
+// Match the userspace ABI while allowing concurrent counter updates through a shared map reference.
+#[repr(C)]
+struct KernelPolicy {
+    verdict: u32,
+    _pad: u32,
+    hit_count: AtomicU64,
+}
+const _: () = {
+    assert!(mem::size_of::<KernelPolicy>() == mem::size_of::<PolicyAction>());
+    assert!(mem::offset_of!(KernelPolicy, hit_count) == mem::offset_of!(PolicyAction, hit_count));
+};
+
 /// Stateless LPM CIDR blocklist (`[u8; 4]` network-order IPv4 source -> `PolicyAction`).
 /// `BPF_F_NO_PREALLOC` (1) is mandatory for BPF LPM tries.
 #[map]
-static XDP_BLOCKLIST: LpmTrie<[u8; 4], PolicyAction> =
+static XDP_BLOCKLIST: LpmTrie<[u8; 4], KernelPolicy> =
     LpmTrie::with_max_entries(65536, BPF_F_NO_PREALLOC);
 
 /// Ingress interface ifindex -> 1 for interfaces opted into XDP fast-path forwarding.
@@ -116,10 +130,16 @@ fn try_router_xdp(ctx: &XdpContext) -> Result<u32, ()> {
     let key = Key::new(32, src_bytes);
     if let Some(policy) = XDP_BLOCKLIST.get(&key) {
         if policy.verdict == VERDICT_DROP {
+            // BPF supports XADD but lacks the full CAS API required by fetch_add.
+            #[cfg(target_arch = "bpf")]
             unsafe {
-                AtomicU64::from_ptr(&policy.hit_count as *const u64 as *mut u64)
-                    .fetch_add(1, Ordering::Relaxed);
+                use core::intrinsics::{atomic_xadd, AtomicOrdering};
+                atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(policy.hit_count.as_ptr(), 1);
             }
+            #[cfg(not(target_arch = "bpf"))]
+            policy
+                .hit_count
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             inc_stat(stats, |s| s.xdp_drop_blocklist += 1);
             return Ok(xdp_action::XDP_DROP);
         }

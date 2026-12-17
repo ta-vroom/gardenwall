@@ -1,0 +1,34 @@
+name: Gardenwall checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  control-plane:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - run: rustup update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: node ui/build.mjs && node --test ui/test/ui.test.mjs
+      - run: cargo build --locked -p routerd
+      - run: python3 scripts/tests/restart.py && bash scripts/tests/boot-health.sh
+      - run: sudo apt-get update && sudo apt-get install -y nftables iproute2 iputils-ping
+      - run: bash scripts/tests/netns.sh
+      - run: sudo apt-get install -y fdisk && python3 -B scripts/tests/installer.py
+  ebpf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Install pinned bpf-linker
+        run: |
+          curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst -o linker.tar.zst
+          echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  linker.tar.zst" | sha256sum -c -
+          tar -xf linker.tar.zst -C "$HOME/.cargo/bin"
+      - run: cargo fmt --manifest-path crates/routerd-ebpf/Cargo.toml -- --check
+      - run: cargo +nightly build --locked --manifest-path crates/routerd-ebpf/Cargo.toml --release --target bpfel-unknown-none -Z build-std=core

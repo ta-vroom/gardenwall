@@ -118,7 +118,9 @@ impl TempPklGuard {
                 .open(&candidate)
             {
                 Ok(mut file) => {
-                    if let Err(e) = file.write_all(pkl_source.as_bytes()).and_then(|_| file.flush())
+                    if let Err(e) = file
+                        .write_all(pkl_source.as_bytes())
+                        .and_then(|_| file.flush())
                     {
                         let _ = std::fs::remove_file(&candidate);
                         return Err(e).with_context(|| {
@@ -130,15 +132,15 @@ impl TempPklGuard {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => {
                     return Err(e).with_context(|| {
-                        format!(
-                            "failed creating temp Pkl file in {}",
-                            dir.display()
-                        )
+                        format!("failed creating temp Pkl file in {}", dir.display())
                     });
                 }
             }
         }
-        bail!("exhausted attempts creating unique temp Pkl file in {}", dir.display())
+        bail!(
+            "exhausted attempts creating unique temp Pkl file in {}",
+            dir.display()
+        )
     }
 }
 
@@ -248,7 +250,10 @@ fn resolve_contained_path(path: &Path, allowed_dir: &Path) -> Result<PathBuf> {
         );
     }
     if !canonical_path.is_file() {
-        bail!("config path {} is not a regular file", canonical_path.display());
+        bail!(
+            "config path {} is not a regular file",
+            canonical_path.display()
+        );
     }
     Ok(canonical_path)
 }
@@ -310,9 +315,8 @@ fn collect_pkl_files_inner(
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
-            let contents = std::fs::read_to_string(&canonical_file).with_context(|| {
-                format!("failed to read Pkl file {}", canonical_file.display())
-            })?;
+            let contents = std::fs::read_to_string(&canonical_file)
+                .with_context(|| format!("failed to read Pkl file {}", canonical_file.display()))?;
             out.insert(rel_key, contents);
         }
     }
@@ -479,7 +483,9 @@ impl RouterConfig {
         }
 
         for n in &self.routing.neighbors {
-            n.peer_ip.parse::<Ipv4Addr>().context("bad neighbor peerIp")?;
+            n.peer_ip
+                .parse::<Ipv4Addr>()
+                .context("bad neighbor peerIp")?;
             check_name("neighbor description", &n.description)?;
             if let Some(imp) = &n.import_policy {
                 if !route_map_names.contains(imp.as_str()) {
@@ -816,11 +822,8 @@ impl RouterConfig {
                     if !u.authorized_keys.is_empty() {
                         let keys: Vec<String> =
                             u.authorized_keys.iter().map(|k| pkl_str(k)).collect();
-                        let _ = writeln!(
-                            out,
-                            "      authorizedKeys = new {{ {} }}",
-                            keys.join("; ")
-                        );
+                        let _ =
+                            writeln!(out, "      authorizedKeys = new {{ {} }}", keys.join("; "));
                     }
                     if let Some(hash) = &u.password_hash {
                         let _ = writeln!(out, "      passwordHash = {}", pkl_str(hash));
@@ -1215,7 +1218,11 @@ routing {
         let leftover = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .any(|e| e.file_name().to_string_lossy().starts_with(".gardenwall_tmp_"));
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".gardenwall_tmp_")
+            });
         assert!(!leftover, "temporary pkl file was not cleaned up");
     }
 
@@ -1240,12 +1247,10 @@ routing {
 
     #[test]
     fn validate_rejects_bad_configs() {
-        let mut base = RouterConfig::load_from_pkl_sync(
-            config_dir().join("router.pkl"),
-            config_dir(),
-        )
-        .unwrap()
-        .0;
+        let mut base =
+            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
+                .unwrap()
+                .0;
 
         // 1. Empty interfaces
         let mut empty_if = base.clone();
@@ -1321,7 +1326,8 @@ routing {
             }],
         });
         base.routing.neighbors[0].import_policy = Some("RM_IN".into());
-        base.validate().expect("valid policy references should pass");
+        base.validate()
+            .expect("valid policy references should pass");
 
         // 8. Duplicate seq in prefix list and route map
         let mut dup_pl_seq = base.clone();
@@ -1610,12 +1616,10 @@ firewallRules = new {
 
     #[test]
     fn compute_diff_detects_all_sections() {
-        let running = RouterConfig::load_from_pkl_sync(
-            config_dir().join("router.pkl"),
-            config_dir(),
-        )
-        .unwrap()
-        .0;
+        let running =
+            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
+                .unwrap()
+                .0;
 
         let same_diff = compute_diff(&running, &running);
         assert!(!same_diff.has_changes);
@@ -1656,12 +1660,10 @@ firewallRules = new {
         let dir = tmp.path().to_path_buf();
         std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
 
-        let mut cfg = RouterConfig::load_from_pkl_sync(
-            config_dir().join("router.pkl"),
-            config_dir(),
-        )
-        .unwrap()
-        .0;
+        let mut cfg =
+            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
+                .unwrap()
+                .0;
 
         cfg.interfaces.insert(
             "mgmt0".into(),
@@ -1737,12 +1739,9 @@ firewallRules = new {
     fn validate_system_ssh_and_users() {
         use crate::types::UserCfg;
 
-        let base = RouterConfig::load_from_pkl_sync(
-            config_dir().join("router.pkl"),
-            config_dir(),
-        )
-        .unwrap()
-        .0;
+        let base = RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
+            .unwrap()
+            .0;
 
         let valid_user = UserCfg {
             name: "ops_admin".into(),
@@ -1832,12 +1831,9 @@ firewallRules = new {
         let dir = tmp.path().to_path_buf();
         std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
 
-        let base = RouterConfig::load_from_pkl_sync(
-            config_dir().join("router.pkl"),
-            config_dir(),
-        )
-        .unwrap()
-        .0;
+        let base = RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
+            .unwrap()
+            .0;
 
         let mut cfg = base.clone();
         cfg.system.ssh.enabled = true;
@@ -1852,7 +1848,9 @@ firewallRules = new {
                 uid: Some(1000),
                 shell: "/usr/bin/fish".into(),
                 groups: vec!["wheel".into()],
-                authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIadmin admin@host".into()],
+                authorized_keys: vec![
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIadmin admin@host".into()
+                ],
                 password_hash: Some("$6$saltsalt$abcdefghijklmnop".into()),
             },
             UserCfg {

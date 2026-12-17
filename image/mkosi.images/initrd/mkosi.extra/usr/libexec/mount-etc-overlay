@@ -48,6 +48,9 @@ mount -t overlay overlay \
     /sysroot/etc
 
 if mountpoint -q /sysroot/var; then
+    if [ -e /sysroot/var/lib/gardenwall/console-password ]; then
+        /bin/sh /sysroot/usr/libexec/gardenwall-console-password
+    fi
     mkdir -p /sysroot/etc/credstore.encrypted
     mount --bind /sysroot/var/lib/credstore.encrypted /sysroot/etc/credstore.encrypted
 

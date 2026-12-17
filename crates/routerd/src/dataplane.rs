@@ -65,47 +65,105 @@ pub struct RealDataplane {
     ebpf: EbpfController,
     frr_dir: PathBuf,
     system_paths: SystemPaths,
-    last_state: Mutex<Option<(RouterConfig, BTreeMap<String, u32>)>>,
+    last_state: Mutex<Option<Applied>>,
+    stages: std::sync::Mutex<crate::health::Checks>,
+}
+
+#[derive(Clone)]
+struct Applied {
+    config: RouterConfig,
+    indices: BTreeMap<String, u32>,
+    rules: Vec<u8>,
 }
 
 impl RealDataplane {
+    async fn stage<T>(
+        &self,
+        name: &str,
+        operation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        self.stages
+            .lock()
+            .unwrap()
+            .insert(name.into(), "running".into());
+        let result = operation.await;
+        self.stages.lock().unwrap().insert(
+            name.into(),
+            if result.is_ok() { "ok" } else { "failed" }.into(),
+        );
+        result.with_context(|| format!("{name} failed"))
+    }
+
     /// Load the eBPF ELF object with pinned maps and initialize the live dataplane controller.
-    pub fn new(
-        ebpf_obj: PathBuf,
-        bpf_pin_path: PathBuf,
-        frr_dir: PathBuf,
-    ) -> anyhow::Result<Self> {
+    pub fn new(ebpf_obj: PathBuf, bpf_pin_path: PathBuf, frr_dir: PathBuf) -> anyhow::Result<Self> {
         let ebpf = EbpfController::load(&ebpf_obj, &bpf_pin_path)?;
         Ok(Self {
             ebpf,
             frr_dir,
             system_paths: SystemPaths::default(),
             last_state: Mutex::new(None),
+            stages: Default::default(),
         })
     }
 }
 
 impl DataplaneBackend for RealDataplane {
+    fn stages(&self) -> crate::health::Checks {
+        self.stages.lock().unwrap().clone()
+    }
+
+    fn drift(&self) -> BoxFuture<'_, crate::health::Checks> {
+        Box::pin(async move {
+            let Some(last) = self.last_state.lock().await.clone() else {
+                return Default::default();
+            };
+            let xdp = self.ebpf.read_telemetry(&last.config, &last.indices);
+            crate::health::inspect(
+                &last.config,
+                &last.rules,
+                &self.frr_dir,
+                &self.system_paths,
+                xdp,
+            )
+            .await
+        })
+    }
+
     fn mode(&self) -> DataplaneMode {
         DataplaneMode::Real
     }
 
     fn apply<'a>(&'a self, cfg: &'a RouterConfig) -> BoxFuture<'a, Result<ApplyReport>> {
         Box::pin(async move {
-            // Strict order: 1) netlink -> 2) eBPF -> 3) nftables -> 4) FRR.
-            let ifindex_map = netlink::reconcile_interfaces(cfg).await?;
-
-            self.ebpf.attach_interfaces(cfg)?;
-            self.ebpf.sync_maps(cfg, &ifindex_map)?;
-
-            nftables::sync_nftables(cfg).await?;
-            frr::sync_frr(cfg, &self.frr_dir).await?;
-            system::sync_system(cfg, &self.system_paths).await?;
-
-            {
-                let mut guard = self.last_state.lock().await;
-                *guard = Some((cfg.clone(), ifindex_map));
-            }
+            self.stages.lock().unwrap().clear();
+            self.stage("preflight", crate::health::preflight(cfg))
+                .await
+                .context(crate::health::PreflightError)?;
+            let indices = self
+                .stage("interfaces", netlink::reconcile_interfaces(cfg))
+                .await?;
+            self.stage("XDP", async {
+                self.ebpf.attach_interfaces(cfg)?;
+                self.ebpf.sync_maps(cfg, &indices)
+            })
+            .await?;
+            let rules = self
+                .stage("nftables", async {
+                    nftables::sync_nftables(cfg).await?;
+                    crate::health::rules().await
+                })
+                .await?;
+            self.stage("FRR", frr::sync_frr(cfg, &self.frr_dir)).await?;
+            self.stage(
+                "users and SSH",
+                system::sync_system(cfg, &self.system_paths),
+            )
+            .await?;
+            *self.last_state.lock().await = Some(Applied {
+                config: cfg.clone(),
+                indices,
+                rules,
+            });
 
             let mut warnings = collect_config_warnings(cfg);
             if !netlink::check_ip_forward().await {
@@ -131,13 +189,16 @@ impl DataplaneBackend for RealDataplane {
         Box::pin(async move {
             let guard = self.last_state.lock().await;
             match guard.as_ref() {
-                Some((cfg, ifindex_map)) => self.ebpf.read_telemetry(cfg, ifindex_map),
+                Some(last) => self.ebpf.read_telemetry(&last.config, &last.indices),
                 None => bail!("no configuration has been applied to RealDataplane yet"),
             }
         })
     }
 
-    fn simulate_packet<'a>(&'a self, _req: PacketSimRequest) -> BoxFuture<'a, Result<PacketSimResult>> {
+    fn simulate_packet<'a>(
+        &'a self,
+        _req: PacketSimRequest,
+    ) -> BoxFuture<'a, Result<PacketSimResult>> {
         Box::pin(async move {
             bail!("packet simulation is only supported in mock dataplane mode; live mode uses kernel XDP")
         })
@@ -325,7 +386,10 @@ impl DataplaneBackend for MockDataplane {
         })
     }
 
-    fn simulate_packet<'a>(&'a self, req: PacketSimRequest) -> BoxFuture<'a, Result<PacketSimResult>> {
+    fn simulate_packet<'a>(
+        &'a self,
+        req: PacketSimRequest,
+    ) -> BoxFuture<'a, Result<PacketSimResult>> {
         Box::pin(async move {
             let src_ip: Ipv4Addr = req
                 .src_ip
@@ -353,10 +417,7 @@ impl DataplaneBackend for MockDataplane {
                         .find(|(_, icfg)| icfg.device == req.ingress_interface)
                 })
                 .with_context(|| {
-                    format!(
-                        "unknown ingress_interface {:?}",
-                        req.ingress_interface
-                    )
+                    format!("unknown ingress_interface {:?}", req.ingress_interface)
                 })?;
 
             let ifindex = st
@@ -493,7 +554,10 @@ mod tests {
     #[tokio::test]
     async fn lpm_longest_prefix_wins_and_hit_counts_survive_reconciles() {
         let dp = MockDataplane::new();
-        let cfg1 = test_config(vec!["198.51.0.0/16", "198.51.100.0/24", "192.0.2.0/24"], false);
+        let cfg1 = test_config(
+            vec!["198.51.0.0/16", "198.51.100.0/24", "192.0.2.0/24"],
+            false,
+        );
         let report = dp.apply(&cfg1).await.expect("apply should succeed");
         assert_eq!(report.blocklist_entries, 3);
         assert_eq!(report.interfaces_synced, 2);
@@ -527,7 +591,10 @@ mod tests {
         assert_eq!(res2.hit_count, Some(2));
 
         // Reconcile: keep 198.51.100.0/24, drop 192.0.2.0/24, add 203.0.113.128/25.
-        let cfg2 = test_config(vec!["198.51.0.0/16", "198.51.100.0/24", "203.0.113.128/25"], false);
+        let cfg2 = test_config(
+            vec!["198.51.0.0/16", "198.51.100.0/24", "203.0.113.128/25"],
+            false,
+        );
         dp.apply(&cfg2).await.unwrap();
 
         let tel = dp.telemetry().await.unwrap();
@@ -536,7 +603,10 @@ mod tests {
             .iter()
             .find(|e| e.cidr == "198.51.100.0/24")
             .expect("surviving /24 entry");
-        assert_eq!(entry_24.hit_count, 2, "hit_count must survive diff-sync reconcile");
+        assert_eq!(
+            entry_24.hit_count, 2,
+            "hit_count must survive diff-sync reconcile"
+        );
         assert!(tel
             .blocklist_entries
             .iter()
@@ -646,7 +716,9 @@ mod tests {
         assert_eq!(tel.blocklist_entries[0].cidr, "198.51.100.0/24");
 
         // Hook was one-shot: next apply succeeds.
-        dp.apply(&cfg2).await.expect("subsequent apply should succeed");
+        dp.apply(&cfg2)
+            .await
+            .expect("subsequent apply should succeed");
         let tel_after = dp.telemetry().await.unwrap();
         assert_eq!(tel_after.blocklist_entries[0].cidr, "192.0.2.0/24");
     }

@@ -28,6 +28,7 @@ args=(
     --ebpf-obj /usr/lib/gardenwall/routerd-ebpf
     --bpf-pin-path /sys/fs/bpf/gardenwall
     --frr-dir /etc/frr
+    --checkpoint /var/lib/gardenwall/confirmed.json
     --git-state-dir "$HISTORY_DIR"
 )
 

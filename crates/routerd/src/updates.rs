@@ -239,10 +239,7 @@ pub fn parse_raw_filename(file_name: &str) -> Option<(String, Option<String>)> {
         }
     }
     if let Some((base, ver)) = stem.rsplit_once('-') {
-        if !base.is_empty()
-            && ver.starts_with(|c: char| c.is_ascii_digit())
-            && ver.contains('.')
-        {
+        if !base.is_empty() && ver.starts_with(|c: char| c.is_ascii_digit()) && ver.contains('.') {
             return Some((base.to_string(), Some(ver.to_string())));
         }
     }
@@ -525,7 +522,10 @@ impl UpdateBackend for MockUpdateBackend {
 
             let _ = progress_tx.send((25, format!("Downloading {component} {target}...")));
             tokio::time::sleep(Duration::from_millis(5)).await;
-            let _ = progress_tx.send((60, format!("Verifying signature for {component} {target}...")));
+            let _ = progress_tx.send((
+                60,
+                format!("Verifying signature for {component} {target}..."),
+            ));
             tokio::time::sleep(Duration::from_millis(5)).await;
 
             let requires_reboot = {
@@ -605,10 +605,9 @@ impl UpdateBackend for MockUpdateBackend {
                     .iter_mut()
                     .find(|e| e.name == name)
                     .with_context(|| format!("unknown extension: {name}"))?;
-                let prev = ext
-                    .previous_version
-                    .take()
-                    .with_context(|| format!("no previous version available for extension {name}"))?;
+                let prev = ext.previous_version.take().with_context(|| {
+                    format!("no previous version available for extension {name}")
+                })?;
                 ext.version = prev.clone();
                 (prev.clone(), prev)
             };
@@ -714,7 +713,11 @@ pub fn parse_bootctl_slot(json_str: &str) -> (String, Option<String>) {
         .and_then(|e| {
             e.as_str()
                 .map(ToOwned::to_owned)
-                .or_else(|| e.get("id").and_then(|id| id.as_str()).map(ToOwned::to_owned))
+                .or_else(|| {
+                    e.get("id")
+                        .and_then(|id| id.as_str())
+                        .map(ToOwned::to_owned)
+                })
                 .or_else(|| {
                     e.get("title")
                         .and_then(|t| t.as_str())
@@ -799,9 +802,11 @@ pub fn parse_sysupdate_components_json(json_str: &str) -> (bool, Vec<String>) {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|item| {
-                        item.as_str()
-                            .map(ToOwned::to_owned)
-                            .or_else(|| item.get("name").and_then(|n| n.as_str()).map(ToOwned::to_owned))
+                        item.as_str().map(ToOwned::to_owned).or_else(|| {
+                            item.get("name")
+                                .and_then(|n| n.as_str())
+                                .map(ToOwned::to_owned)
+                        })
                     })
                     .collect()
             })
@@ -812,9 +817,11 @@ pub fn parse_sysupdate_components_json(json_str: &str) -> (bool, Vec<String>) {
         let comps = arr
             .iter()
             .filter_map(|item| {
-                item.as_str()
-                    .map(ToOwned::to_owned)
-                    .or_else(|| item.get("name").and_then(|n| n.as_str()).map(ToOwned::to_owned))
+                item.as_str().map(ToOwned::to_owned).or_else(|| {
+                    item.get("name")
+                        .and_then(|n| n.as_str())
+                        .map(ToOwned::to_owned)
+                })
             })
             .collect();
         return (false, comps);
@@ -849,7 +856,11 @@ pub fn parse_sysupdate_list_json(
         if current_version.is_none() {
             current_version = versions
                 .iter()
-                .find(|v| v.get("installed").and_then(|b| b.as_bool()).unwrap_or(false))
+                .find(|v| {
+                    v.get("installed")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false)
+                })
                 .and_then(|v| v.get("version").and_then(|s| s.as_str()))
                 .map(ToOwned::to_owned);
         }
@@ -857,10 +868,16 @@ pub fn parse_sysupdate_list_json(
             let mut candidates: Vec<String> = versions
                 .iter()
                 .filter(|v| {
-                    v.get("available").and_then(|b| b.as_bool()).unwrap_or(false)
+                    v.get("available")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false)
                         || v.get("newest").and_then(|b| b.as_bool()).unwrap_or(false)
                 })
-                .filter_map(|v| v.get("version").and_then(|s| s.as_str()).map(ToOwned::to_owned))
+                .filter_map(|v| {
+                    v.get("version")
+                        .and_then(|s| s.as_str())
+                        .map(ToOwned::to_owned)
+                })
                 .collect();
             candidates.sort_by(|a, b| cmp_versions(a, b));
             available_version = candidates.pop();
@@ -907,7 +924,10 @@ fn collect_raw_entries(dir: &Path) -> BTreeMap<String, Vec<RawFileEntry>> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Some(file_name) = path.file_name().and_then(|n| n.to_str()).map(ToOwned::to_owned)
+        let Some(file_name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToOwned::to_owned)
         else {
             continue;
         };
@@ -964,12 +984,11 @@ pub fn scan_extension_dir(
             },
         };
 
-        let symlink_target_ver = entries.iter().find_map(|e| e.symlink_target_version.clone());
-
-        let mut versions: Vec<String> = entries
+        let symlink_target_ver = entries
             .iter()
-            .filter_map(|e| e.version.clone())
-            .collect();
+            .find_map(|e| e.symlink_target_version.clone());
+
+        let mut versions: Vec<String> = entries.iter().filter_map(|e| e.version.clone()).collect();
         versions.sort_by(|a, b| cmp_versions(b, a));
         versions.dedup();
 
@@ -1109,12 +1128,8 @@ pub fn rollback_extension_files(base_dir: &Path, name: &str) -> Result<()> {
                 previous.file_name
             )
         })?;
-        std::fs::rename(&tmp_link, &symlink_entry.path).with_context(|| {
-            format!(
-                "failed updating symlink {}",
-                symlink_entry.path.display()
-            )
-        })?;
+        std::fs::rename(&tmp_link, &symlink_entry.path)
+            .with_context(|| format!("failed updating symlink {}", symlink_entry.path.display()))?;
         return Ok(());
     }
 
@@ -1324,15 +1339,14 @@ impl UpdateBackend for RealUpdateBackend {
 
     fn list_extensions(&self) -> BoxFuture<'_, Result<Vec<InstalledExtension>>> {
         Box::pin(async move {
-            let sysext_merged = match Self::run_cmd("systemd-sysext", &["status", "--json=short"])
-                .await
-            {
-                Ok(out) => parse_sysext_status_json(&out),
-                Err(e) => {
-                    tracing::debug!("systemd-sysext status unavailable: {e:#}");
-                    HashSet::new()
-                }
-            };
+            let sysext_merged =
+                match Self::run_cmd("systemd-sysext", &["status", "--json=short"]).await {
+                    Ok(out) => parse_sysext_status_json(&out),
+                    Err(e) => {
+                        tracing::debug!("systemd-sysext status unavailable: {e:#}");
+                        HashSet::new()
+                    }
+                };
             let confext_merged =
                 match Self::run_cmd("systemd-confext", &["status", "--json=short"]).await {
                     Ok(out) => parse_sysext_status_json(&out),
@@ -1342,7 +1356,8 @@ impl UpdateBackend for RealUpdateBackend {
                     }
                 };
 
-            let mut all = scan_extension_dir(&self.extensions_dir, ExtensionKind::Sysext, &sysext_merged);
+            let mut all =
+                scan_extension_dir(&self.extensions_dir, ExtensionKind::Sysext, &sysext_merged);
             all.extend(scan_extension_dir(
                 &self.confexts_dir,
                 ExtensionKind::Confext,
@@ -1355,22 +1370,24 @@ impl UpdateBackend for RealUpdateBackend {
 
     fn check_updates(&self) -> BoxFuture<'_, Result<Vec<ComponentUpdateInfo>>> {
         Box::pin(async move {
-            let comps_out =
-                Self::run_cmd("/usr/lib/systemd/systemd-sysupdate", &["components", "--json=short"])
-                    .await?;
+            let comps_out = Self::run_cmd(
+                "/usr/lib/systemd/systemd-sysupdate",
+                &["components", "--json=short"],
+            )
+            .await?;
             let (has_default, named) = parse_sysupdate_components_json(&comps_out);
 
             let mut results = Vec::new();
             let mut seen_host = false;
 
             if has_default && !named.iter().any(|c| c == "host") {
-                if let Ok(out) =
-                    Self::run_cmd("/usr/lib/systemd/systemd-sysupdate", &["list", "--json=short"])
-                        .await
+                if let Ok(out) = Self::run_cmd(
+                    "/usr/lib/systemd/systemd-sysupdate",
+                    &["list", "--json=short"],
+                )
+                .await
                 {
-                    if let Ok(info) =
-                        parse_sysupdate_list_json("host", ComponentKind::Os, &out)
-                    {
+                    if let Ok(info) = parse_sysupdate_list_json("host", ComponentKind::Os, &out) {
                         results.push(info);
                         seen_host = true;
                     }
@@ -1453,9 +1470,12 @@ impl UpdateBackend for RealUpdateBackend {
                 .await
                 .ok()
             } else {
-                Self::run_cmd("/usr/lib/systemd/systemd-sysupdate", &["list", "--json=short"])
-                    .await
-                    .ok()
+                Self::run_cmd(
+                    "/usr/lib/systemd/systemd-sysupdate",
+                    &["list", "--json=short"],
+                )
+                .await
+                .ok()
             };
             let detected_version = list_out
                 .and_then(|out| parse_sysupdate_list_json(component, kind, &out).ok())
@@ -1467,7 +1487,10 @@ impl UpdateBackend for RealUpdateBackend {
 
             if component == "host" {
                 *self.staged_os_version.lock().await = Some(applied_version.clone());
-                let _ = progress_tx.send((100, format!("OS update {applied_version} staged; reboot required")));
+                let _ = progress_tx.send((
+                    100,
+                    format!("OS update {applied_version} staged; reboot required"),
+                ));
                 return Ok(ApplyUpdateResult {
                     component: "host".to_string(),
                     version: applied_version,
@@ -1838,8 +1861,9 @@ impl UpdateManager {
         });
         if name == "gardenwall-ui" {
             if let Some(ref ver) = status.ui_version {
-                self.commit
-                    .emit_event(RouterEvent::UiUpdated { version: ver.clone() });
+                self.commit.emit_event(RouterEvent::UiUpdated {
+                    version: ver.clone(),
+                });
             }
         }
         Ok(status)
@@ -1862,8 +1886,9 @@ impl UpdateManager {
         });
         if name == "gardenwall-ui" {
             if let Some(ref ver) = status.ui_version {
-                self.commit
-                    .emit_event(RouterEvent::UiUpdated { version: ver.clone() });
+                self.commit.emit_event(RouterEvent::UiUpdated {
+                    version: ver.clone(),
+                });
             }
         }
         Ok(status)
@@ -1894,7 +1919,10 @@ impl UpdateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{commit::tests::TestBackend, types::{DataplaneBackend, RouterConfig}};
+    use crate::{
+        commit::tests::TestBackend,
+        types::{DataplaneBackend, RouterConfig},
+    };
 
     fn config_dir() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1933,7 +1961,10 @@ SYSEXT_LEVEL='1.2'
             parsed.get("PRETTY_NAME").map(String::as_str),
             Some("Gardenwall OS 1.2.3")
         );
-        assert_eq!(parsed.get("IMAGE_VERSION").map(String::as_str), Some("1.2.3"));
+        assert_eq!(
+            parsed.get("IMAGE_VERSION").map(String::as_str),
+            Some("1.2.3")
+        );
         assert_eq!(parsed.get("SYSEXT_LEVEL").map(String::as_str), Some("1.2"));
 
         assert_eq!(parse_bless_status("good\n"), BlessStatus::Good);
@@ -1949,8 +1980,7 @@ SYSEXT_LEVEL='1.2'
 
     #[test]
     fn parses_sysext_status_and_sysupdate_json() {
-        let sysext_json =
-            r#"[{"hierarchy":"/usr","extensions":["gardenwall-ui","gardenwall-plugin-wireguard"],"since":"2026-01-01"}]"#;
+        let sysext_json = r#"[{"hierarchy":"/usr","extensions":["gardenwall-ui","gardenwall-plugin-wireguard"],"since":"2026-01-01"}]"#;
         let merged = parse_sysext_status_json(sysext_json);
         assert!(merged.contains("gardenwall-ui"));
         assert!(merged.contains("gardenwall-plugin-wireguard"));
@@ -1962,7 +1992,8 @@ SYSEXT_LEVEL='1.2'
         assert_eq!(comps, vec!["gardenwall-ui"]);
 
         let list_json = r#"{"current":"1.0.0","available":"1.0.2","versions":[{"version":"1.0.2","available":true,"newest":true},{"version":"1.0.0","installed":true}]}"#;
-        let info = parse_sysupdate_list_json("gardenwall-ui", ComponentKind::Sysext, list_json).unwrap();
+        let info =
+            parse_sysupdate_list_json("gardenwall-ui", ComponentKind::Sysext, list_json).unwrap();
         assert_eq!(info.current_version.as_deref(), Some("1.0.0"));
         assert_eq!(info.available_version.as_deref(), Some("1.0.2"));
         assert!(info.update_available);
@@ -2041,7 +2072,10 @@ SYSEXT_LEVEL='1.2'
         let ui_dir = tmp.path().join("ui");
         std::fs::create_dir_all(&ui_dir).unwrap();
         std::fs::write(ui_dir.join("ui-version.json"), r#"{"version":"2.3.4"}"#).unwrap();
-        assert_eq!(read_ui_version_file(Some(&ui_dir)).as_deref(), Some("2.3.4"));
+        assert_eq!(
+            read_ui_version_file(Some(&ui_dir)).as_deref(),
+            Some("2.3.4")
+        );
     }
 
     #[tokio::test]
@@ -2103,12 +2137,7 @@ SYSEXT_LEVEL='1.2'
                     }
                     _ => {}
                 }
-                if saw_started
-                    && saw_progress
-                    && saw_completed
-                    && saw_refreshed
-                    && saw_ui_updated
-                {
+                if saw_started && saw_progress && saw_completed && saw_refreshed && saw_ui_updated {
                     break;
                 }
             }
@@ -2135,7 +2164,10 @@ SYSEXT_LEVEL='1.2'
         let mgr = UpdateManager::new(backend.clone(), commit);
 
         // Disable then enable
-        let st = mgr.disable_extension("gardenwall-plugin-wireguard").await.unwrap();
+        let st = mgr
+            .disable_extension("gardenwall-plugin-wireguard")
+            .await
+            .unwrap();
         let wg = st
             .extensions
             .iter()
@@ -2144,7 +2176,10 @@ SYSEXT_LEVEL='1.2'
         assert!(!wg.enabled);
         assert!(!wg.merged);
 
-        let st = mgr.enable_extension("gardenwall-plugin-wireguard").await.unwrap();
+        let st = mgr
+            .enable_extension("gardenwall-plugin-wireguard")
+            .await
+            .unwrap();
         let wg = st
             .extensions
             .iter()
@@ -2167,7 +2202,10 @@ SYSEXT_LEVEL='1.2'
         assert_eq!(wg.previous_version, None);
 
         // Second rollback fails (no previous version)
-        assert!(mgr.rollback_extension("gardenwall-plugin-wireguard").await.is_err());
+        assert!(mgr
+            .rollback_extension("gardenwall-plugin-wireguard")
+            .await
+            .is_err());
 
         // Host update stages OS and sets reboot_required
         mgr.start_apply("host".to_string(), None).await.unwrap();
@@ -2186,5 +2224,27 @@ SYSEXT_LEVEL='1.2'
         let st = mgr.status().await.unwrap();
         assert!(st.slot.reboot_required);
         assert_eq!(st.slot.staged_os_version.as_deref(), Some("1.1.0"));
+    }
+
+    #[tokio::test]
+    async fn interrupted_host_update_preserves_boot_slot_and_allows_retry() {
+        let backend = Arc::new(MockUpdateBackend::new());
+        let mgr = UpdateManager::new(backend.clone(), make_commit());
+        let before = mgr.status().await.unwrap().slot;
+        backend.set_fail_next_apply("interrupted transfer").await;
+        for outcome in [UpdateJobState::Failed, UpdateJobState::Completed] {
+            mgr.start_apply("host".into(), None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while mgr.updates().await.active_job.unwrap().state == UpdateJobState::Running {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(mgr.updates().await.active_job.unwrap().state, outcome);
+            let slot = mgr.status().await.unwrap().slot;
+            assert_eq!(slot.active_slot, before.active_slot);
+            assert_eq!(slot.reboot_required, outcome == UpdateJobState::Completed);
+        }
     }
 }

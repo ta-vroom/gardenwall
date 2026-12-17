@@ -1,7 +1,7 @@
 [Unit]
 Description=Gardenwall routerd control plane
-After=network-pre.target local-fs.target frr.service sys-fs-bpf.mount
-Wants=frr.service sys-fs-bpf.mount
+After=network-pre.target local-fs.target frr.service sys-fs-bpf.mount gardenwall-ssh-hostkeys.service
+Wants=frr.service sys-fs-bpf.mount gardenwall-ssh-hostkeys.service
 Before=network-online.target
 
 [Service]

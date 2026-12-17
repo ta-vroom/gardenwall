@@ -24,7 +24,12 @@ use axum::{
     Json, Router,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::{net::SocketAddr, path::{Path, PathBuf}, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tower_http::{
     cors::CorsLayer,
     services::{ServeDir, ServeFile},
@@ -44,18 +49,17 @@ struct ErrorResponse {
 }
 
 fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        status,
-        Json(ErrorResponse {
-            error: msg.into(),
-        }),
-    )
+    (status, Json(ErrorResponse { error: msg.into() }))
 }
 
 fn parse_optional_json<T: DeserializeOwned + Default>(
     bytes: &[u8],
 ) -> Result<T, (StatusCode, Json<ErrorResponse>)> {
-    let trimmed = bytes.iter().copied().skip_while(|b| b.is_ascii_whitespace()).count();
+    let trimmed = bytes
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .count();
     if trimmed == 0 {
         return Ok(T::default());
     }
@@ -84,7 +88,10 @@ async fn require_auth(
             .headers()
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+            .and_then(|s| {
+                s.strip_prefix("Bearer ")
+                    .or_else(|| s.strip_prefix("bearer "))
+            })
             .is_some_and(|token| constant_time_eq(token.as_bytes(), expected.as_bytes()));
 
         if !authorized {
@@ -104,7 +111,11 @@ struct HealthResponse {
 
 async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
-        status: "ok",
+        status: if state.commit.degraded().await {
+            "degraded"
+        } else {
+            "ok"
+        },
         version: env!("CARGO_PKG_VERSION"),
         mode: state.commit.backend().mode(),
         auth_required: state.auth_token.is_some(),
@@ -113,6 +124,11 @@ async fn get_health(State(state): State<AppState>) -> Json<HealthResponse> {
 
 #[derive(Debug, Serialize)]
 struct StatusResponse {
+    recovery_error: Option<String>,
+    last_applied_ms: u64,
+    stages: crate::health::Checks,
+    failed_stages: crate::health::Checks,
+    drift: crate::health::Checks,
     mode: DataplaneMode,
     auth_required: bool,
     revision: u64,
@@ -126,6 +142,11 @@ struct StatusResponse {
 async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
     let st = state.commit.status().await;
     Json(StatusResponse {
+        recovery_error: st.recovery_error,
+        last_applied_ms: st.last_applied_ms,
+        stages: state.commit.backend().stages(),
+        failed_stages: st.failed_stages,
+        drift: st.drift,
         mode: state.commit.backend().mode(),
         auth_required: state.auth_token.is_some(),
         revision: st.revision,
@@ -276,14 +297,19 @@ async fn post_commit(
         .filter(|&s| s > 0)
         .map(Duration::from_secs);
 
-    let outcome = state
-        .commit
-        .commit(timeout, req.message)
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let outcome = {
+        // A disconnected HTTP client must not cancel an in-flight transaction.
+        let manager = state.commit.clone();
+        tokio::spawn(async move { manager.commit(timeout, req.message).await })
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    }
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
     if let Ok(telemetry) = state.commit.backend().telemetry().await {
-        state.commit.emit_event(RouterEvent::TelemetryUpdated { telemetry });
+        state
+            .commit
+            .emit_event(RouterEvent::TelemetryUpdated { telemetry });
     }
 
     Ok(Json(CommitResponse {
@@ -302,11 +328,14 @@ struct ConfirmResponse {
 async fn post_confirm(
     State(state): State<AppState>,
 ) -> Result<Json<ConfirmResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let revision = state
-        .commit
-        .confirm()
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let revision = {
+        // A disconnected HTTP client must not cancel an in-flight transaction.
+        let manager = state.commit.clone();
+        tokio::spawn(async move { manager.confirm().await })
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    }
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
     Ok(Json(ConfirmResponse {
         confirmed: true,
         revision,
@@ -329,14 +358,19 @@ async fn post_rollback(
     body: Bytes,
 ) -> Result<Json<RollbackResponse>, (StatusCode, Json<ErrorResponse>)> {
     let req: RollbackRequest = parse_optional_json(&body)?;
-    let (rolled_back_to, running) = state
-        .commit
-        .rollback(req.revision)
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let (rolled_back_to, running) = {
+        // A disconnected HTTP client must not cancel an in-flight transaction.
+        let manager = state.commit.clone();
+        tokio::spawn(async move { manager.rollback(req.revision).await })
+            .await
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    }
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
     if let Ok(telemetry) = state.commit.backend().telemetry().await {
-        state.commit.emit_event(RouterEvent::TelemetryUpdated { telemetry });
+        state
+            .commit
+            .emit_event(RouterEvent::TelemetryUpdated { telemetry });
     }
 
     Ok(Json(RollbackResponse {
@@ -383,7 +417,9 @@ async fn post_simulate_packet(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
     if let Ok(telemetry) = state.commit.backend().telemetry().await {
-        state.commit.emit_event(RouterEvent::TelemetryUpdated { telemetry });
+        state
+            .commit
+            .emit_event(RouterEvent::TelemetryUpdated { telemetry });
     }
 
     Ok(Json(res))
@@ -602,12 +638,21 @@ pub fn build_router_with_updates(
     };
 
     let protected = Router::new()
-        .route("/api/v1/candidate", post(post_candidate).delete(delete_candidate))
+        .route(
+            "/api/v1/candidate",
+            post(post_candidate).delete(delete_candidate),
+        )
         .route("/api/v1/commit", post(post_commit))
         .route("/api/v1/confirm", post(post_confirm))
         .route("/api/v1/rollback", post(post_rollback))
-        .route("/api/v1/system/updates/check", post(post_system_updates_check))
-        .route("/api/v1/system/updates/apply", post(post_system_updates_apply))
+        .route(
+            "/api/v1/system/updates/check",
+            post(post_system_updates_check),
+        )
+        .route(
+            "/api/v1/system/updates/apply",
+            post(post_system_updates_apply),
+        )
         .route(
             "/api/v1/system/extensions/{name}/enable",
             post(post_extension_enable),
@@ -856,7 +901,11 @@ xdpBlocklist = new { "198.51.100.0/24" }
         // 2. GET /candidate & GET /diff
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/v1/candidate").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/v1/candidate")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -883,7 +932,9 @@ xdpBlocklist = new { "198.51.100.0/24" }
                     .uri("/api/v1/commit")
                     .header(header::AUTHORIZATION, "Bearer tok")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"confirm_timeout_secs":30,"message":"test rev 2"}"#))
+                    .body(Body::from(
+                        r#"{"confirm_timeout_secs":30,"message":"test rev 2"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -944,7 +995,11 @@ xdpBlocklist = new { "198.51.100.0/24" }
         // 7. Telemetry + simulate packet
         let resp = app
             .clone()
-            .oneshot(Request::get("/api/v1/telemetry").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::get("/api/v1/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1301,7 +1356,10 @@ routing { asn = 65088; routerId = "10.10.0.1" }
             .unwrap();
         let (status, body) = read_json(resp).await;
         assert_eq!(status, StatusCode::OK, "body={body}");
-        assert!(body["pkl_source"].as_str().unwrap().contains("198.18.0.0/15"));
+        assert!(body["pkl_source"]
+            .as_str()
+            .unwrap()
+            .contains("198.18.0.0/15"));
         assert_eq!(body["diff"]["xdp_blocklist"]["added"][0], "198.18.0.0/15");
 
         let diff_resp = app

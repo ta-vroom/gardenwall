@@ -12,6 +12,7 @@ ui/dist
 mkosi.output/
 mkosi.cache/
 mkosi.builddir/
+mkosi.tools/
 *.raw
 *.raw.xz
 *.raw.zst

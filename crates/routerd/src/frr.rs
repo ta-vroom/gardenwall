@@ -3,7 +3,14 @@ use anyhow::{bail, Context, Result};
 use std::{fmt::Write as _, path::Path, process::Stdio};
 use tokio::process::Command;
 
-const FRR_RELOAD_BIN: &str = "/usr/lib/frr/frr-reload.py";
+fn reload_binary() -> &'static str {
+    let alma = "/usr/libexec/frr/frr-reload.py";
+    if Path::new(alma).is_file() {
+        alma
+    } else {
+        "/usr/lib/frr/frr-reload.py"
+    }
+}
 
 fn policy_action_str(action: BgpPolicyAction) -> &'static str {
     match action {
@@ -113,22 +120,28 @@ pub async fn sync_frr(cfg: &RouterConfig, frr_dir: &Path) -> Result<()> {
 
     tokio::fs::write(&staged_path, rendered.as_bytes())
         .await
-        .with_context(|| format!("failed to write staged FRR config {}", staged_path.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to write staged FRR config {}",
+                staged_path.display()
+            )
+        })?;
 
-    let output = Command::new(FRR_RELOAD_BIN)
+    let reload = reload_binary();
+    let output = Command::new(reload)
         .arg("--reload")
         .arg(&staged_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .await
-        .with_context(|| format!("failed to spawn {FRR_RELOAD_BIN}"))?;
+        .with_context(|| format!("failed to spawn {reload}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         bail!(
-            "{FRR_RELOAD_BIN} --reload {} failed (status={}): stderr={} stdout={}",
+            "{reload} --reload {} failed (status={}): stderr={} stdout={}",
             staged_path.display(),
             output.status,
             stderr.trim(),

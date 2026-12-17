@@ -9,7 +9,11 @@ env = config.get("Environment") or {}
 root_mib = int(env.get("ROOT_SLOT_SIZE_MIB", "2048"))
 verity_mib = max(16, (root_mib + 63) // 64)
 
-mkosi_dir = pathlib.Path(__file__).resolve().parent
+# mkosi mounts this script at /work/configure. Write through the source
+# mount, but return paths in the caller's filesystem to systemd-repart.
+mkosi_dir = pathlib.Path(os.environ.get("SRCDIR", pathlib.Path(__file__).resolve().parent))
+host_dir = next((pathlib.Path(tree["Source"]) for tree in config.get("BuildSources", [])
+                 if not tree.get("Target")), mkosi_dir)
 gen_dir = mkosi_dir / ".mkosi.repart.generated"
 gen_dir.mkdir(parents=True, exist_ok=True)
 verity_conf = gen_dir / "11-root-verity.conf"
@@ -26,7 +30,7 @@ verity_conf.write_text(
 )
 os.chmod(verity_conf, 0o644)
 
-gen_dir_str = str(gen_dir)
+gen_dir_str = str(host_dir / gen_dir.name)
 repart_dirs = list(config.get("RepartDirectories") or [])
 if gen_dir_str not in repart_dirs:
     repart_dirs.insert(0, gen_dir_str)
@@ -35,7 +39,7 @@ config["RepartDirectories"] = repart_dirs
 stage_dir = mkosi_dir / ".mkosi.stage"
 if stage_dir.is_dir():
     extra_trees = list(config.get("ExtraTrees") or [])
-    stage_str = str(stage_dir)
+    stage_str = str(host_dir / stage_dir.name)
     if not any(
         (item.get("Source") == stage_str if isinstance(item, dict) else item == stage_str)
         for item in extra_trees

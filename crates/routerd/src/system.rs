@@ -225,8 +225,9 @@ async fn best_effort_restorecon(path: &Path) {
 async fn load_managed_users(path: &Path) -> Result<BTreeSet<String>> {
     match tokio::fs::read_to_string(path).await {
         Ok(contents) => {
-            let users: BTreeSet<String> = serde_json::from_str(&contents)
-                .with_context(|| format!("failed parsing managed users state {}", path.display()))?;
+            let users: BTreeSet<String> = serde_json::from_str(&contents).with_context(|| {
+                format!("failed parsing managed users state {}", path.display())
+            })?;
             Ok(users)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
@@ -428,9 +429,8 @@ pub async fn sync_sshd(cfg: &RouterConfig, paths: &SystemPaths) -> Result<()> {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
-            return Err(e).with_context(|| {
-                format!("failed reading {}", paths.sshd_dropin_path.display())
-            });
+            return Err(e)
+                .with_context(|| format!("failed reading {}", paths.sshd_dropin_path.display()));
         }
     };
 
@@ -441,17 +441,37 @@ pub async fn sync_sshd(cfg: &RouterConfig, paths: &SystemPaths) -> Result<()> {
     }
 
     let sshd_conf = render_sshd_config(cfg);
+    let socket_dropin = render_sshd_socket_dropin(cfg);
+    // Unrelated commits and automatic rollbacks must not consume systemd's
+    // socket start limit. Still repair inactive sockets and changed drop-ins.
+    if cfg.system.ssh.enabled
+        && previous_sshd.as_deref() == Some(sshd_conf.as_bytes())
+        && tokio::fs::read(&paths.sshd_socket_dropin_path)
+            .await
+            .as_deref()
+            .ok()
+            == Some(socket_dropin.as_bytes())
+        && run_cmd("systemctl", &["is-active", "--quiet", "sshd.socket"])
+            .await?
+            .status
+            .success()
+    {
+        return Ok(());
+    }
     tokio::fs::write(&paths.sshd_dropin_path, sshd_conf.as_bytes())
         .await
         .with_context(|| format!("failed writing {}", paths.sshd_dropin_path.display()))?;
-    tokio::fs::set_permissions(&paths.sshd_dropin_path, std::fs::Permissions::from_mode(0o644))
-        .await
-        .with_context(|| {
-            format!(
-                "failed setting permissions on {}",
-                paths.sshd_dropin_path.display()
-            )
-        })?;
+    tokio::fs::set_permissions(
+        &paths.sshd_dropin_path,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed setting permissions on {}",
+            paths.sshd_dropin_path.display()
+        )
+    })?;
 
     let test_out = run_cmd("sshd", &["-t"]).await?;
     if !test_out.status.success() {
@@ -475,15 +495,9 @@ pub async fn sync_sshd(cfg: &RouterConfig, paths: &SystemPaths) -> Result<()> {
             .await
             .with_context(|| format!("failed creating {}", parent.display()))?;
     }
-    let socket_dropin = render_sshd_socket_dropin(cfg);
     tokio::fs::write(&paths.sshd_socket_dropin_path, socket_dropin.as_bytes())
         .await
-        .with_context(|| {
-            format!(
-                "failed writing {}",
-                paths.sshd_socket_dropin_path.display()
-            )
-        })?;
+        .with_context(|| format!("failed writing {}", paths.sshd_socket_dropin_path.display()))?;
 
     if cfg.system.ssh.enabled {
         best_effort_semanage_ssh_port(cfg.system.ssh.port).await;

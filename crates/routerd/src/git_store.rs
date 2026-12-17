@@ -124,7 +124,11 @@ impl GitConfigStore {
             run_git(&repo_dir, &["init", "-b", "main"]).await?;
         }
         run_git(&repo_dir, &["config", "user.name", "gardenwall"]).await?;
-        run_git(&repo_dir, &["config", "user.email", "routerd@gardenwall.local"]).await?;
+        run_git(
+            &repo_dir,
+            &["config", "user.email", "routerd@gardenwall.local"],
+        )
+        .await?;
 
         Ok(Self {
             repo_dir,
@@ -225,8 +229,14 @@ mod tests {
             sshd_socket_dropin: "[Socket]\nListenStream=\nListenStream=2222\n".into(),
         };
         let pkl1 = BTreeMap::from([
-            ("router.pkl".to_string(), "amends \"schema.pkl\"\n".to_string()),
-            ("firewall.pkl".to_string(), "firewallRules = new {}\n".to_string()),
+            (
+                "router.pkl".to_string(),
+                "amends \"schema.pkl\"\n".to_string(),
+            ),
+            (
+                "firewall.pkl".to_string(),
+                "firewallRules = new {}\n".to_string(),
+            ),
             (
                 "policies/bgp.pkl".to_string(),
                 "prefixLists = new {}\n".to_string(),
@@ -281,7 +291,9 @@ mod tests {
     #[tokio::test]
     async fn record_revision_rejects_traversal_paths() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = GitConfigStore::init(tmp.path().join("history")).await.unwrap();
+        let store = GitConfigStore::init(tmp.path().join("history"))
+            .await
+            .unwrap();
         let art = RenderedArtifacts {
             frr_conf: String::new(),
             nftables_script: String::new(),
@@ -289,7 +301,10 @@ mod tests {
             sshd_socket_dropin: String::new(),
         };
         let bad = BTreeMap::from([("../escape.pkl".to_string(), "x = 1".to_string())]);
-        let err = store.record_revision(1, "bad", &bad, &art).await.unwrap_err();
+        let err = store
+            .record_revision(1, "bad", &bad, &art)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("invalid path component"));
     }
 }

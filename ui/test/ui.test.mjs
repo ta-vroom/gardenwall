@@ -968,7 +968,7 @@ test('Dynamic plugin loader handles valid plugins, cache-busting, and invalid mo
   }
 });
 
-test('Easy mode Apply banner stages changes and applies immediately without commit-confirm', async () => {
+test('Easy mode Apply banner stages changes and requires confirmation within 60 seconds', async () => {
   const srv = await startMockServer({ requireAuth: false });
   try {
     const { GardenwallApiClient } = await import('../dist/src/api.js');
@@ -994,16 +994,20 @@ test('Easy mode Apply banner stages changes and applies immediately without comm
     assert.match(pendingHtml, /data-action="easy-apply"/);
     assert.match(pendingHtml, /data-action="discard-candidate"/);
 
-    // Apply immediately -> commits without pending_confirm, advances revision, clears banner
-    const applied = await store.applyChangesImmediate();
+    // Exercise the same commit path as the Easy mode button.
+    const applied = await store.commitCandidate(60);
     assert.equal(applied, true);
 
     const after = store.getState();
     assert.equal(after.status.revision, 2);
     assert.equal(after.status.has_candidate, false);
-    assert.equal(after.status.pending_confirm, null);
+    assert.equal(after.status.pending_confirm.remaining_secs, 60);
+    assert.match(renderAppHtml(after), /COMMIT-CONFIRM ACTIVE/);
     assert.doesNotMatch(renderAppHtml(after), /class="apply-banner"/);
-    assert.ok(after.toasts.some((t) => t.level === 'success' && /Changes applied \(revision #2\)/.test(t.title)));
+    const degraded = { ...after, status: { ...after.status, recovery_error: 'Retries <pending>' } };
+    assert.match(renderAppHtml(degraded), /Retries &lt;pending&gt;/);
+    assert.match(renderAppHtml(degraded), /data-action="confirm-commit" disabled/);
+    assert.equal(await store.confirmCommit(), true);
 
     store.destroy();
   } finally {

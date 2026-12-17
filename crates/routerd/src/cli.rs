@@ -33,7 +33,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Start the routerd control-plane daemon and HTTP/WS API
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Validate a Pkl configuration file and optionally render FRR/nftables artifacts
     Validate(ValidateArgs),
     /// Control a running routerd instance via its HTTP or Unix-socket API
@@ -94,6 +94,10 @@ pub struct ServeArgs {
     /// Directory for Git-backed configuration revision history
     #[arg(long, default_value = ".gardenwall-state/history")]
     pub git_state_dir: PathBuf,
+
+    /// Atomic confirmed configuration. When present it takes precedence over --config.
+    #[arg(long)]
+    pub checkpoint: Option<PathBuf>,
 
     /// Disable Git-backed configuration history
     #[arg(long)]
@@ -247,10 +251,22 @@ pub async fn run_serve_with_updates(
     backend: Arc<dyn DataplaneBackend>,
     update_backend: Arc<dyn UpdateBackend>,
 ) -> Result<()> {
-    let (initial_cfg, initial_pkl) =
+    let restored = args
+        .checkpoint
+        .as_deref()
+        .map(crate::recovery::load)
+        .transpose()?
+        .flatten();
+    let first_boot = restored.is_none();
+    let (initial_cfg, initial_pkl) = if let Some(cfg) = restored {
+        tracing::info!("restoring confirmed configuration");
+        let source = cfg.to_pkl();
+        (cfg, source)
+    } else {
         RouterConfig::load_from_pkl_with_source(&args.config, &args.config_dir)
             .await
-            .with_context(|| format!("failed loading initial config {}", args.config.display()))?;
+            .with_context(|| format!("failed loading initial config {}", args.config.display()))?
+    };
 
     let report = backend
         .apply(&initial_cfg)
@@ -265,6 +281,9 @@ pub async fn run_serve_with_updates(
     );
 
     let auth_token = resolve_auth_token(&args)?;
+    if first_boot {
+        crate::recovery::save(args.checkpoint.as_deref(), &initial_cfg).await?;
+    }
     let git_store = if args.no_git_history {
         None
     } else {
@@ -294,8 +313,11 @@ pub async fn run_serve_with_updates(
             args.config_dir.clone(),
             git_store,
         )
-        .await,
+        .await
+        .with_checkpoint(args.checkpoint),
     );
+    let monitor = commit.clone();
+    tokio::spawn(async move { monitor.monitor().await });
     let updates = Arc::new(UpdateManager::new(update_backend, Arc::clone(&commit)));
     let router = api::build_router_with_updates(commit, updates, auth_token, args.ui_dir.clone());
 
@@ -339,8 +361,15 @@ pub fn run_validate(
 }
 
 enum TargetTransport {
-    Tcp { host_header: String, addr: String, base_path: String },
-    Unix { socket_path: PathBuf, base_path: String },
+    Tcp {
+        host_header: String,
+        addr: String,
+        base_path: String,
+    },
+    Unix {
+        socket_path: PathBuf,
+        base_path: String,
+    },
 }
 
 fn parse_target_url(url: &str) -> Result<TargetTransport> {
@@ -463,7 +492,11 @@ pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
             SystemAction::Status | SystemAction::Extensions => {
                 (Method::GET, "/api/v1/system/status".to_string(), None)
             }
-            SystemAction::Check => (Method::POST, "/api/v1/system/updates/check".to_string(), None),
+            SystemAction::Check => (
+                Method::POST,
+                "/api/v1/system/updates/check".to_string(),
+                None,
+            ),
             SystemAction::Update { component, version } => (
                 Method::POST,
                 "/api/v1/system/updates/apply".to_string(),
@@ -584,8 +617,14 @@ mod tests {
 
     #[test]
     fn cli_parses_serve_validate_and_ctl() {
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "ssh",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Ssh);
@@ -611,8 +650,14 @@ mod tests {
             _ => panic!("expected serve"),
         }
 
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "ssh",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Ssh);
@@ -620,8 +665,14 @@ mod tests {
             _ => panic!("expected validate"),
         }
 
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "frr"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "frr",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Frr);
@@ -629,8 +680,14 @@ mod tests {
             _ => panic!("expected validate"),
         }
 
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "ssh",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Ssh);
@@ -667,8 +724,14 @@ mod tests {
             _ => panic!("expected ctl"),
         }
 
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "ssh",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Ssh);
@@ -699,8 +762,14 @@ mod tests {
             _ => panic!("expected ctl"),
         }
 
-        let cli = Cli::try_parse_from(["routerd", "validate", "config/router.pkl", "--format", "ssh"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "routerd",
+            "validate",
+            "config/router.pkl",
+            "--format",
+            "ssh",
+        ])
+        .unwrap();
         match cli.command {
             Commands::Validate(v) => {
                 assert_eq!(v.format, ValidateFormat::Ssh);
@@ -736,6 +805,7 @@ mod tests {
             auth_token: None,
             no_auth: true,
             git_state_dir: "/tmp/git-hist".into(),
+            checkpoint: None,
             no_git_history: false,
         };
         assert!(resolve_auth_token(&args).unwrap().is_none());
@@ -760,7 +830,10 @@ mod tests {
             format!("router bgp {}\n", cfg.routing.asn)
         }
         fn fake_nft(cfg: &RouterConfig) -> String {
-            format!("table ip gardenwall_nat {{ /* {} */ }}\n", cfg.snat_rules.len())
+            format!(
+                "table ip gardenwall_nat {{ /* {} */ }}\n",
+                cfg.snat_rules.len()
+            )
         }
 
         let pkl = config_dir().join("router.pkl");

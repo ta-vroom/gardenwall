@@ -351,6 +351,7 @@ export class AppStore {
 
     if (!this.telemetryTimer) {
       this.telemetryTimer = setInterval(() => {
+        void this.refreshHealth();
         if (!this.state.wsConnected) {
           void this.refreshTelemetry();
         }
@@ -615,6 +616,22 @@ export class AppStore {
     }
   }
 
+  private async refreshHealth(): Promise<void> {
+    const previous = this.state.status;
+    if (!previous) return;
+    try {
+      const status = await this.api.getStatus();
+      if (previous !== this.state.status) return;
+      if (previous.revision !== status.revision || !!previous.pending_confirm !== !!status.pending_confirm) {
+        await this.refreshAll();
+      } else if (JSON.stringify(previous) !== JSON.stringify(status)) {
+        this.setState({ status });
+      }
+    } catch {
+      // Preserve the last published state while reconnecting.
+    }
+  }
+
   async refreshTelemetry(): Promise<void> {
     try {
       const telemetry = await this.api.getTelemetry();
@@ -681,12 +698,12 @@ export class AppStore {
     }
   }
 
-  async commitCandidate(): Promise<boolean> {
+  async commitCandidate(timeout = this.state.confirmTimeoutSecs): Promise<boolean> {
     this.setState({ studioBusy: true, studioError: null });
     try {
       const req: { confirm_timeout_secs?: number; message?: string } = {};
-      if (this.state.confirmTimeoutSecs && this.state.confirmTimeoutSecs > 0) {
-        req.confirm_timeout_secs = this.state.confirmTimeoutSecs;
+      if (timeout && timeout > 0) {
+        req.confirm_timeout_secs = timeout;
       }
       if (this.state.commitMessage.trim()) {
         req.message = this.state.commitMessage.trim();
@@ -714,32 +731,6 @@ export class AppStore {
       const msg = this.handleError(err, 'Commit');
       this.setState({ studioBusy: false, studioError: msg });
       this.addToast('error', 'Commit failed', msg);
-      return false;
-    }
-  }
-
-  async applyChangesImmediate(): Promise<boolean> {
-    this.setState({ studioBusy: true, studioError: null });
-    try {
-      const res = await this.api.commit({});
-      this.setState({
-        studioBusy: false,
-        studioError: null,
-        commitMessage: '',
-        editorDirty: false,
-        changesDrawerOpen: false,
-      });
-      await this.refreshAll();
-      this.addToast(
-        'success',
-        `Changes applied (revision #${res.revision})`,
-        'Pending changes are now live. Use History to rollback if needed.',
-      );
-      return true;
-    } catch (err) {
-      const msg = this.handleError(err, 'Apply changes');
-      this.setState({ studioBusy: false, studioError: msg });
-      this.addToast('error', 'Apply failed', msg);
       return false;
     }
   }
