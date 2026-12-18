@@ -40,7 +40,7 @@ if [ -n "$EBPF_OBJ" ]; then
     fi
 elif command -v bpf-linker >/dev/null 2>&1; then
     echo "==> Building routerd-ebpf (bpfel-unknown-none, release)"
-    cargo +nightly build --manifest-path "$ROOT_DIR/crates/routerd-ebpf/Cargo.toml" \
+    cargo +"$(cat "$ROOT_DIR/crates/routerd-ebpf/toolchain")" build --manifest-path "$ROOT_DIR/crates/routerd-ebpf/Cargo.toml" \
         --offline --release --target bpfel-unknown-none -Z build-std=core
     EBPF_OBJ="$DEFAULT_EBPF_OBJ"
 elif [ -f "$DEFAULT_EBPF_OBJ" ]; then

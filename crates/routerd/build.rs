@@ -9,7 +9,7 @@ fn main() {
             no_default_features: false,
             features: &[],
         }],
-        aya_build::Toolchain::default(),
+        aya_build::Toolchain::Custom(include_str!("../routerd-ebpf/toolchain").trim()),
     )
     .expect("failed to build routerd-ebpf eBPF program");
 }

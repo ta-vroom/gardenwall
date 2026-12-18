@@ -24,11 +24,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install nightly --profile minimal --component rust-src
+      - run: rustup toolchain install "$(cat crates/routerd-ebpf/toolchain)" --profile minimal --component rust-src
       - name: Install pinned bpf-linker
         run: |
           curl -fsSL https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst -o linker.tar.zst
           echo "0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410  linker.tar.zst" | sha256sum -c -
           tar -xf linker.tar.zst -C "$HOME/.cargo/bin"
       - run: cargo fmt --manifest-path crates/routerd-ebpf/Cargo.toml -- --check
-      - run: cargo +nightly build --locked --manifest-path crates/routerd-ebpf/Cargo.toml --release --target bpfel-unknown-none -Z build-std=core
+      - run: cargo +"$(cat crates/routerd-ebpf/toolchain)" build --locked --manifest-path crates/routerd-ebpf/Cargo.toml --release --target bpfel-unknown-none -Z build-std=core

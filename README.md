@@ -107,7 +107,7 @@ node ui/build.mjs && node --test ui/test/ui.test.mjs
 
 ## Production Deployment Notes
 
-- **Build kernel XDP bytecode:** `routerd-ebpf` is excluded from default workspace builds because it requires `bpf-linker` and nightly `rust-src`. On a host with both installed, build the eBPF object or enable `--features embed-ebpf`.
+- **Build kernel XDP bytecode:** `routerd-ebpf` is excluded from default workspace builds because it requires `bpf-linker` and the pinned nightly (`rustup toolchain install "$(cat crates/routerd-ebpf/toolchain)" --profile minimal --component rust-src`). On a host with both installed, build the eBPF object or enable `--features embed-ebpf`.
 - **Pin both maps and XDP links:** `EbpfController` pins maps and XDP `FdLink` handles under `--bpf-pin-path` (default `/sys/fs/bpf/gardenwall`) so restarts do not drop XDP attachments.
 - **Pkl evaluation security:** `pklr` is compiled with `default-features = false, features = ["native-io"]` (no `http` feature) so policies cannot fetch remote modules. Keep `--config-dir` (`/var/lib/gardenwall/config` on the image) root-owned; `RouterConfig` canonicalizes paths and rejects traversal outside `--config-dir`.
 - **API authentication & binding:** Mutating routes (`POST/DELETE /api/v1/candidate`, `POST /api/v1/commit`, `POST /api/v1/confirm`, `POST /api/v1/rollback`) require `Authorization: Bearer <token>` whenever `--no-auth` is not set. Prefer `--unix-socket /run/gardenwall/routerd.sock` or binding `--bind` to a dedicated `mgmt`-zone address.
