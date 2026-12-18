@@ -1,3 +1,4 @@
+mod generations;
 mod transaction;
 use crate::{
     config::{compute_diff, ConfigDiff},
@@ -54,6 +55,8 @@ pub struct HistoryEntryInfo {
     pub message: Option<String>,
     pub confirmed: bool,
     pub git_commit: Option<String>,
+    #[serde(default)]
+    pub generation_hash: Option<String>,
     pub summary: HistorySummary,
 }
 
@@ -78,6 +81,7 @@ impl HistoryEntry {
             message: self.message.clone(),
             confirmed: self.confirmed,
             git_commit: self.git_commit.clone(),
+            generation_hash: None,
             summary: self.summary.clone(),
         }
     }
@@ -222,6 +226,7 @@ pub struct CommitManager {
     // Serialize writers across I/O. Readers only lock the last published state.
     transaction: Arc<Mutex<()>>,
     checkpoint: Option<PathBuf>,
+    generations: Option<Arc<Mutex<generations::Store>>>,
     state: Arc<Mutex<CommitState>>,
     backend: Arc<dyn DataplaneBackend>,
     allowed_config_dir: PathBuf,
@@ -261,6 +266,7 @@ impl CommitManager {
         Self {
             transaction: Arc::new(Mutex::new(())),
             checkpoint: None,
+            generations: None,
             state: Arc::new(Mutex::new(CommitState {
                 drift: Default::default(),
                 failed_stages: Default::default(),
@@ -332,6 +338,10 @@ impl CommitManager {
         }
     }
 
+    pub(crate) fn set_git_store(&mut self, store: Option<Arc<GitConfigStore>>) {
+        self.git_store = store;
+    }
+
     pub fn with_checkpoint(mut self, path: Option<PathBuf>) -> Self {
         self.checkpoint = path;
         self
@@ -386,7 +396,11 @@ impl CommitManager {
                 .pending_confirm
                 .as_ref()
                 .map(PendingConfirmState::to_info),
-            history_len: st.history.len(),
+            history_len: if self.generations.is_some() {
+                (st.next_revision - 1) as usize
+            } else {
+                st.history.len()
+            },
         }
     }
 
@@ -490,7 +504,13 @@ impl CommitManager {
         cfg: RouterConfig,
         source: String,
     ) -> Result<(RouterConfig, ConfigDiff)> {
-        let pkl_files = snapshot_pkl_files(&self.allowed_config_dir, &source);
+        let pkl_files = if self.generations.is_some() {
+            let mut files = crate::config::collect_pkl_files(&self.allowed_config_dir)?;
+            files.insert("router.pkl".into(), source.clone());
+            files
+        } else {
+            snapshot_pkl_files(&self.allowed_config_dir, &source)
+        };
         let _writer = self.transaction.lock().await;
         let diff = {
             let mut st = self.state.lock().await;
@@ -534,10 +554,21 @@ impl CommitManager {
             .candidate
             .clone()
             .context("no candidate configuration staged")?;
+        let new_rev = st.next_revision;
         drop(st);
-        let apply_report = self
-            .apply_transaction(&next, confirm_timeout.is_none())
-            .await?;
+        let confirmed_now = confirm_timeout.is_none();
+        let entry = HistoryEntry {
+            revision: new_rev,
+            timestamp_unix_ms: now_unix_ms(),
+            message: message.clone(),
+            confirmed: confirmed_now,
+            git_commit: None,
+            summary: HistorySummary::from_config(&next),
+            config: next.clone(),
+            pkl_source: next_pkl.clone(),
+            pkl_files: next_pkl_files.clone(),
+        };
+        let apply_report = self.apply_transaction(&entry, true).await?;
         let mut st = self.state.lock().await;
         st.candidate = None;
         st.recovery_error = None;
@@ -548,27 +579,20 @@ impl CommitManager {
         let prev_pkl = st.running_pkl.clone();
         let prev_pkl_files = st.running_pkl_files.clone();
 
-        let new_rev = st.next_revision;
         st.next_revision += 1;
         st.running = next.clone();
-        st.running_pkl = next_pkl.clone();
+        st.running_pkl = next_pkl;
         st.running_pkl_files = next_pkl_files.clone();
         st.current_revision = new_rev;
 
-        let confirmed_now = confirm_timeout.is_none();
-        st.history.push(HistoryEntry {
-            revision: new_rev,
-            timestamp_unix_ms: now_unix_ms(),
-            message: message.clone(),
-            confirmed: confirmed_now,
-            git_commit: None,
-            summary: HistorySummary::from_config(&next),
-            config: next.clone(),
-            pkl_source: next_pkl,
-            pkl_files: next_pkl_files.clone(),
-        });
-        if st.history.len() > MAX_HISTORY {
-            let overflow = st.history.len() - MAX_HISTORY;
+        st.history.push(entry);
+        let limit = if self.generations.is_some() && self.git_store.is_none() {
+            1
+        } else {
+            MAX_HISTORY
+        };
+        if st.history.len() > limit {
+            let overflow = st.history.len() - limit;
             st.history.drain(0..overflow);
         }
 
@@ -631,7 +655,7 @@ impl CommitManager {
 
     pub async fn confirm(&self) -> Result<u64> {
         let _writer = self.transaction.lock().await;
-        let (rev, msg, cfg, pkl_files) = {
+        let entry = {
             let st = self.state.lock().await;
             let pending = st
                 .pending_confirm
@@ -640,40 +664,35 @@ impl CommitManager {
             if Instant::now() >= pending.deadline || st.recovery_error.is_some() {
                 bail!("cannot confirm expired or degraded configuration");
             }
-            let running = st.running.clone();
+            let entry = st
+                .history
+                .iter()
+                .find(|h| h.revision == pending.revision)
+                .context("pending generation missing")?
+                .clone();
             drop(st);
-            crate::recovery::save(self.checkpoint.as_deref(), &running).await?;
+            self.persist_revision(&entry, false).await?;
             let mut st = self.state.lock().await;
             st.pending_confirm = None;
             if let Some(tx) = st.confirm_tx.take() {
                 let _ = tx.send(());
             }
-            let mut commit_msg = String::from("confirmed configuration change");
-            let mut cfg_opt = None;
-            let mut pkl_files_opt = None;
-            if let Some(entry) = st
-                .history
-                .iter_mut()
-                .rev()
-                .find(|h| h.revision == pending.revision)
-            {
-                entry.confirmed = true;
-                if let Some(m) = &entry.message {
-                    commit_msg = m.clone();
-                }
-                cfg_opt = Some(entry.config.clone());
-                pkl_files_opt = Some(entry.pkl_files.clone());
+            if let Some(rev) = st.history.iter_mut().find(|h| h.revision == entry.revision) {
+                rev.confirmed = true;
             }
-            (
-                pending.revision,
-                commit_msg,
-                cfg_opt.unwrap_or_else(|| st.running.clone()),
-                pkl_files_opt.unwrap_or_else(|| st.running_pkl_files.clone()),
-            )
+            entry
         };
-
-        self.record_git_for_revision(rev, &msg, &cfg, &pkl_files)
-            .await;
+        let rev = entry.revision;
+        self.record_git_for_revision(
+            rev,
+            entry
+                .message
+                .as_deref()
+                .unwrap_or("confirmed configuration change"),
+            &entry.config,
+            &entry.pkl_files,
+        )
+        .await;
         let _ = self.events.send(RouterEvent::Confirmed { revision: rev });
         Ok(rev)
     }
@@ -688,60 +707,31 @@ impl CommitManager {
         {
             bail!("cannot roll back to the pending revision");
         }
-        let (rev, cfg, pkl, pkl_files) = match target_revision {
-            Some(rev) => st
-                .history
-                .iter()
-                .rfind(|h| h.revision == rev)
-                .map(|h| {
-                    (
-                        h.revision,
-                        h.config.clone(),
-                        h.pkl_source.clone(),
-                        h.pkl_files.clone(),
-                    )
-                })
-                .with_context(|| format!("revision {rev} not found in history"))?,
-            None => {
-                if let Some(p) = pending {
-                    st.history
-                        .iter()
-                        .rfind(|h| h.revision == p.rollback_to_revision)
-                        .map(|h| {
-                            (
-                                h.revision,
-                                h.config.clone(),
-                                h.pkl_source.clone(),
-                                h.pkl_files.clone(),
-                            )
-                        })
-                        .unwrap_or((
-                            p.rollback_to_revision,
-                            p.rollback_config,
-                            p.rollback_pkl,
-                            p.rollback_pkl_files,
-                        ))
-                } else {
-                    let cur = st.current_revision;
-                    st.history
-                        .iter()
-                        .rfind(|h| h.revision < cur && h.confirmed)
-                        .or_else(|| st.history.iter().rfind(|h| h.revision < cur))
-                        .map(|h| {
-                            (
-                                h.revision,
-                                h.config.clone(),
-                                h.pkl_source.clone(),
-                                h.pkl_files.clone(),
-                            )
-                        })
-                        .context("no previous revision available to roll back to")?
-                }
+        let target = target_revision.or_else(|| pending.as_ref().map(|p| p.rollback_to_revision));
+        let entry = if self.generations.is_some() {
+            drop(st);
+            self.stored_rollback(target).await?
+        } else {
+            let entry = match target {
+                Some(id) => st.history.iter().find(|h| h.revision == id),
+                None => st
+                    .history
+                    .iter()
+                    .rfind(|h| h.revision < st.current_revision && h.confirmed),
             }
+            .context("no matching revision available to roll back to")?
+            .clone();
+            drop(st);
+            entry
         };
-
-        drop(st);
-        self.apply_transaction(&cfg, true).await?;
+        self.apply_transaction(&entry, false).await?;
+        let HistoryEntry {
+            revision: rev,
+            config: cfg,
+            pkl_source: pkl,
+            pkl_files,
+            ..
+        } = entry;
         let mut st = self.state.lock().await;
         if let Some(tx) = st.confirm_tx.take() {
             let _ = tx.send(());
@@ -773,8 +763,19 @@ impl CommitManager {
     }
 
     pub async fn history(&self) -> (u64, Vec<HistoryEntryInfo>) {
+        let _writer = self.transaction.lock().await;
         let st = self.state.lock().await;
-        let entries = st.history.iter().map(HistoryEntry::to_info).collect();
+        let entries = if let Some(store) = &self.generations {
+            let mut entries = store.lock().await.history();
+            for info in &mut entries {
+                if let Some(entry) = st.history.iter().find(|e| e.revision == info.revision) {
+                    info.git_commit = entry.git_commit.clone();
+                }
+            }
+            entries
+        } else {
+            st.history.iter().map(HistoryEntry::to_info).collect()
+        };
         (st.current_revision, entries)
     }
 }

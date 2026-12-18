@@ -73,9 +73,17 @@ cargo run --offline -p routerd -- ctl --url http://127.0.0.1:8080 history
 
 Easy mode starts a 60-second confirmation timer. Check connectivity from a second session before confirming. Advanced mode lets you change the timeout or commit immediately. API clients must supply `confirm_timeout_secs` to request a timer.
 
-The installed image seeds `/var/lib/gardenwall/confirmed.json` on first boot. A confirmed commit, immediate commit or successful manual rollback replaces that file atomically. A restart during a pending change restores the previous checkpoint. Protect it like the original configuration because it can contain account data. The Git repository holds a separate audit log. Revision numbers and interactive rollback history restart with the daemon.
+### Configuration generations
 
-For standalone deployments, pass `--checkpoint PATH` to opt in. Create the parent directory first. Startup validates the saved configuration and stops if it is invalid. Restore a trusted backup while the daemon is stopped. Once a checkpoint exists it takes precedence over `--config`. Stage edits to the original Pkl files through the CLI or API. The recovered editor source is regenerated from the saved values, so comments and imports may differ.
+The appliance keeps immutable revisions in `/var/lib/gardenwall/generations/`. On first boot routerd imports a legacy `/var/lib/gardenwall/confirmed.json` if present, otherwise it evaluates the configured Pkl entrypoint. The old checkpoint and Git repository stay on disk. The checkpoint stops receiving changes, so an older OS slot that only understands JSON may restore an older configuration. Original comments cannot be recovered from JSON.
+
+A successful commit stores the evaluated configuration and its Pkl source bundle. A timed commit leaves the previous revision selected for startup until confirmation. If it expires or routerd restarts, the unconfirmed revision remains visible in history and cannot be activated by rollback. Confirming or rolling back appends an activation record and preserves the original revision ID and hash. New commits always get a new ID. Use `routerd ctl history` or `GET /api/v1/history` to inspect the full `generation_hash`. The UI shows its prefix.
+
+Routerd encodes the bundle as versioned CBOR with stable field and map ordering. FastCDC splits it into 1–16 KiB chunks with a 4 KiB target. Each unique BLAKE3 digest addresses one Zstandard level 3 compressed chunk in SQLite. Each manifest includes the ordered chunk digests, revision metadata, confirmed selection and previous record hash. The generation ID in the API is numeric and its hash is the BLAKE3 digest of the original manifest. Identical configurations committed twice can have different generation hashes. SQLite commits the chunks, record and authenticated head together with full synchronization.
+
+Routerd checks keyed BLAKE3 authentication on the record chain and head at startup. It checks individual chunks and validates the configuration when loading a revision. Keep the private `manifest.key` and `history.db` together in a protected backup made while routerd is stopped. If validation fails, restore the directory from a trusted backup. Losing the key prevents recovery from that database. The database contains sensitive historical data and has no automatic pruning. Use encrypted storage where appropriate. Local authentication cannot detect replacement of both files or replay of a complete older database. There is no TPM or external rollback counter.
+
+For standalone use, pass `--generation-store DIR` with a fresh directory name under an existing private parent. Add `--checkpoint PATH` for one-time JSON import. Using only `--checkpoint PATH` retains the legacy single-file behavior. Git export remains optional and best effort. Set `ROUTERD_GIT_HISTORY=1` on the image to enable it, or use `--no-git-history` to disable it when running standalone.
 
 When a timed rollback fails the console reports degraded status and retries every five seconds. Confirmations are blocked after expiry. For other application failures routerd attempts to reapply the running configuration. If that fails, check `journalctl -u gardenwall-routerd` and explicitly reapply a known good revision. Linux subsystem changes can take effect independently.
 
@@ -111,7 +119,7 @@ Gardenwall ships a `mkosi` build system under `image/` (use `mkosi -C image`), m
 
 - **Immutable A/B layout:** Read-only `erofs` + signed `dm-verity` root slots (`ROOT_SLOT_SIZE_MIB=2048` in `image/mkosi.slot-size.conf`), Unified Kernel Images (`systemd-boot`), and `systemd-sysupdate` transfers in `image/mkosi.extra/usr/lib/sysupdate.d/` (point `Path=` to your release artifact URL).
 - **Stateless `/etc`, persistent `/var`:** Custom `initrd` (`image/mkosi.images/initrd/`) mounts `/sysroot/var` (`PARTLABEL=var`) and overlays a volatile `tmpfs` over `/sysroot/etc`, binding persistent `/var/lib/iota/machine-id` and `/var/lib/credstore.encrypted`.
-- **Router runtime wiring:** `gardenwall-routerd.service` runs `/usr/libexec/gardenwall-routerd-launch`, seeding `/var/lib/gardenwall/config` from `/usr/share/gardenwall/config/*.pkl` on first boot, maintaining git history in `/var/lib/gardenwall/history`, managing `nftables` directly (`firewalld` is removed), and reloading `frr.service` (`bgpd` + `staticd` enabled in `/etc/frr/daemons`). Optional overrides can be placed in `/var/lib/gardenwall/routerd.env` (`GARDENWALL_AUTH_TOKEN`, `ROUTERD_BIND`, `ROUTERD_UNIX_SOCKET`, `ROUTERD_MOCK`, `ROUTERD_EXTRA_ARGS`).
+- **Router runtime wiring:** `gardenwall-routerd.service` runs `/usr/libexec/gardenwall-routerd-launch`, seeding `/var/lib/gardenwall/config` from `/usr/share/gardenwall/config/*.pkl` on first boot, maintaining generation history in `/var/lib/gardenwall/generations`, managing `nftables` directly (`firewalld` is removed), and reloading `frr.service` (`bgpd` + `staticd` enabled in `/etc/frr/daemons`). Optional overrides can be placed in `/var/lib/gardenwall/routerd.env` (`GARDENWALL_AUTH_TOKEN`, `ROUTERD_BIND`, `ROUTERD_UNIX_SOCKET`, `ROUTERD_MOCK`, `ROUTERD_EXTRA_ARGS`).
 - **Health gate & SSH:** `gardenwall-boot-health.service` checks SSH, `nft list ruleset`, default route, and outbound connectivity before `boot-complete.target` blesses an unblessed A/B slot. SSH listens on port `2222` with persistent host keys in `/var/lib/ssh`.
 
 ### Factory IPv4 network
@@ -124,7 +132,7 @@ The image loads the `inet gardenwall_edge` nftables table before networkd. It pe
 
 ### Building an Image
 
-1. Install the static musl Rust target once so `routerd` builds cleanly across host/guest glibc versions (e.g. Arch host targeting AlmaLinux 10):
+1. Install a musl C compiler for bundled SQLite and Zstandard (`musl` on Arch or `musl-tools` on Ubuntu, providing `musl-gcc`). Install the static musl Rust target once so `routerd` builds cleanly across host/guest glibc versions (e.g. Arch host targeting AlmaLinux 10):
    ```bash
    rustup target add x86_64-unknown-linux-musl
    ```

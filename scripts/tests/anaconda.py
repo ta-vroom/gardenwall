@@ -138,7 +138,8 @@ def exercise(iso, tmp, mode="password", cert=None):
             "ls -Z /etc/shadow | grep -q ':shadow_t:'",
             "systemctl is-active --quiet gardenwall-routerd",
             "systemctl is-active --quiet sshd.socket",
-            "test -s /var/lib/gardenwall/confirmed.json",
+            "test -s /var/lib/gardenwall/generations/history.db",
+            "test -s /var/lib/gardenwall/generations/manifest.key",
             "nft list table inet gardenwall_filter",
         ]
         if mode != "plain":

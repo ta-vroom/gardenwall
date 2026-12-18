@@ -308,6 +308,7 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
         message: body.message ?? `Commit #${state.revision}`,
         confirmed: timeout === null,
         git_commit: 'abc1234',
+        generation_hash: 'abcd'.repeat(16),
         summary: {
           interfaces: 2,
           neighbors: 1,
@@ -707,6 +708,7 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
       assert.match(html, /00:12/);
     }
     assert.match(renderAppHtml(store.getState()), /git:abc1234/);
+    assert.match(renderAppHtml(store.getState()), /BLAKE3 abcdabcdabcd/);
 
     // Confirm commit
     const okConfirm = await store.confirmCommit();

@@ -29,9 +29,14 @@ args=(
     --ebpf-obj /usr/lib/gardenwall/routerd-ebpf
     --bpf-pin-path /sys/fs/bpf/gardenwall
     --frr-dir /etc/frr
+    --generation-store /var/lib/gardenwall/generations
     --checkpoint /var/lib/gardenwall/confirmed.json
     --git-state-dir "$HISTORY_DIR"
 )
+
+if [ "${ROUTERD_GIT_HISTORY:-0}" != "1" ]; then
+    args+=(--no-git-history)
+fi
 
 if [ -n "${ROUTERD_UNIX_SOCKET:-}" ]; then
     args+=(--unix-socket "$ROUTERD_UNIX_SOCKET")

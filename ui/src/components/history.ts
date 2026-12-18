@@ -31,6 +31,7 @@ export function renderHistory(state: AppState): string {
                       <div>
                         <div class="timeline-meta">
                           <span class="badge ${isCurrent ? 'badge-mgmt' : 'badge-neutral'} mono">REV #${escapeHtml(rev.revision)}</span>
+                          ${rev.generation_hash ? `<span class="badge badge-neutral mono" title="${escapeHtml(rev.generation_hash)}">BLAKE3 ${escapeHtml(rev.generation_hash.slice(0, 12))}</span>` : ''}
                           ${rev.git_commit ? `<span class="badge badge-neutral mono">git:${escapeHtml(rev.git_commit)}</span>` : ''}
                           ${isCurrent ? '<span class="badge badge-accept">RUNNING</span>' : ''}
                           ${
@@ -55,7 +56,7 @@ export function renderHistory(state: AppState): string {
                           type="button"
                           class="btn ${isCurrent ? '' : 'btn-danger'} btn-sm"
                           data-rollback-rev="${escapeHtml(rev.revision)}"
-                          ${isCurrent || state.studioBusy ? 'disabled' : ''}
+                          ${isCurrent || !rev.confirmed || state.studioBusy ? 'disabled' : ''}
                         >
                           ${isCurrent ? 'Active' : `Rollback to #${escapeHtml(rev.revision)}`}
                         </button>

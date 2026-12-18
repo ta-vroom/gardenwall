@@ -95,6 +95,10 @@ api("confirm", {})
 subprocess.run(["systemctl", "restart", "gardenwall-routerd"], check=True)
 restored = wait_for(lambda status: status["running"]["routing"]["asn"] == base + 2)
 assert not restored["recovery_error"]
+history = api("history")
+assert history["current_revision"] == 3
+assert [r["confirmed"] for r in history["revisions"]] == [True, False, True]
+assert len({bytes.fromhex(r["generation_hash"]) for r in history["revisions"]}) == 3
 subprocess.run(["nft", "list", "table", "inet", "gardenwall_filter"], check=True)
 subprocess.run(["ip", "route", "get", "10.10.0.2"], check=True)
 subprocess.run(["systemctl", "is-active", "--quiet", "sshd.socket"], check=True)

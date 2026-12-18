@@ -5,14 +5,12 @@ impl CommitManager {
     // both application and (for confirmed revisions) persistence succeed.
     pub(super) async fn apply_transaction(
         &self,
-        next: &RouterConfig,
-        persist: bool,
+        entry: &HistoryEntry,
+        new: bool,
     ) -> Result<ApplyReport> {
         let result = async {
-            let report = self.backend.apply(next).await?;
-            if persist {
-                crate::recovery::save(self.checkpoint.as_deref(), next).await?;
-            }
+            let report = self.backend.apply(&entry.config).await?;
+            self.persist_revision(entry, new).await?;
             Ok::<_, anyhow::Error>(report)
         }
         .await;

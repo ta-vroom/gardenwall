@@ -250,6 +250,7 @@ export interface HistoryRevision {
   message: string;
   confirmed: boolean;
   git_commit?: string | null;
+  generation_hash?: string | null;
   summary: RevisionSummary;
 }
 

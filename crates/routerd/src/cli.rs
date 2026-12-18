@@ -99,6 +99,10 @@ pub struct ServeArgs {
     #[arg(long)]
     pub checkpoint: Option<PathBuf>,
 
+    /// Private generation directory. Imports --checkpoint once if present.
+    #[arg(long)]
+    pub generation_store: Option<PathBuf>,
+
     /// Disable Git-backed configuration history
     #[arg(long)]
     pub no_git_history: bool,
@@ -251,18 +255,35 @@ pub async fn run_serve_with_updates(
     backend: Arc<dyn DataplaneBackend>,
     update_backend: Arc<dyn UpdateBackend>,
 ) -> Result<()> {
-    let restored = args
+    let mut existing = None;
+    let existing_dir = match &args.generation_store {
+        Some(dir) if dir.try_exists()? => Some(dir),
+        _ => None,
+    };
+    let mut first_boot = false;
+    let (initial_cfg, initial_pkl) = if let Some(dir) = existing_dir {
+        let mgr = CommitManager::restore_generations(
+            dir.clone(),
+            backend.clone(),
+            args.config_dir.clone(),
+        )
+        .await
+        .context("opening authenticated generation store")?;
+        let (revision, cfg, source) = mgr.running().await;
+        tracing::info!(revision, "restoring confirmed generation");
+        existing = Some(mgr);
+        (cfg, source)
+    } else if let Some(cfg) = args
         .checkpoint
         .as_deref()
         .map(crate::recovery::load)
         .transpose()?
-        .flatten();
-    let first_boot = restored.is_none();
-    let (initial_cfg, initial_pkl) = if let Some(cfg) = restored {
-        tracing::info!("restoring confirmed configuration");
+        .flatten()
+    {
         let source = cfg.to_pkl();
         (cfg, source)
     } else {
+        first_boot = true;
         RouterConfig::load_from_pkl_with_source(&args.config, &args.config_dir)
             .await
             .with_context(|| format!("failed loading initial config {}", args.config.display()))?
@@ -281,7 +302,7 @@ pub async fn run_serve_with_updates(
     );
 
     let auth_token = resolve_auth_token(&args)?;
-    if first_boot {
+    if args.generation_store.is_none() && first_boot {
         crate::recovery::save(args.checkpoint.as_deref(), &initial_cfg).await?;
     }
     let git_store = if args.no_git_history {
@@ -298,24 +319,32 @@ pub async fn run_serve_with_updates(
             Err(e) => {
                 tracing::warn!(
                     dir = %args.git_state_dir.display(),
-                    "failed initializing Git config store (continuing with in-memory history): {e:#}"
+                    "Git export unavailable: {e:#}"
                 );
                 None
             }
         }
     };
 
-    let commit = Arc::new(
-        CommitManager::with_git_store(
+    let commit = Arc::new(if let Some(mut mgr) = existing {
+        mgr.set_git_store(git_store);
+        mgr
+    } else {
+        let mut mgr = CommitManager::with_git_store(
             initial_cfg,
             initial_pkl,
             backend,
             args.config_dir.clone(),
             git_store,
         )
-        .await
-        .with_checkpoint(args.checkpoint),
-    );
+        .await;
+        if let Some(dir) = args.generation_store {
+            mgr.initialize_generations(dir).await?;
+        } else {
+            mgr = mgr.with_checkpoint(args.checkpoint);
+        }
+        mgr
+    });
     let monitor = commit.clone();
     tokio::spawn(async move { monitor.monitor().await });
     let updates = Arc::new(UpdateManager::new(update_backend, Arc::clone(&commit)));
@@ -806,6 +835,7 @@ mod tests {
             no_auth: true,
             git_state_dir: "/tmp/git-hist".into(),
             checkpoint: None,
+            generation_store: None,
             no_git_history: false,
         };
         assert!(resolve_auth_token(&args).unwrap().is_none());
