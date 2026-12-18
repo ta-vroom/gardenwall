@@ -21,16 +21,16 @@ dev bind="127.0.0.1:8080": ui-build
 alias serve-mock := dev
 
 # Build UI and start routerd in live dataplane mode
-serve bind="127.0.0.1:8080" config="config/router.pkl": ui-build
-    cargo run --offline -p routerd -- serve --bind {{bind}} --config {{config}}
+serve bind="127.0.0.1:8080" *args: ui-build
+    cargo run --offline -p routerd -- serve --bind {{bind}} {{args}}
 
-# Validate a Pkl configuration and render json, frr, or nft output
-validate format="json" file="config/router.pkl":
-    cargo run --offline -p routerd -- validate {{file}} --format {{format}}
+# Validate a Pkl configuration and render cbor, frr, or nft output
+validate format="check" file="config/router.pkl":
+    cargo run --offline -p routerctl -- validate {{file}} --format {{format}}
 
-# Run routerd ctl subcommands against a running daemon
+# Run routerctl subcommands against a running daemon
 ctl *args:
-    cargo run --offline -p routerd -- ctl {{args}}
+    cargo run --offline -p routerctl -- {{args}}
 
 # Run all Rust and Web UI tests
 test: ui-test
@@ -56,7 +56,7 @@ clean:
     cargo clean
     rm -rf ui/dist
 
-# Build and stage routerd, Web UI, configs, and optional eBPF ELF for mkosi
+# Build and stage routerd, routerctl, Web UI, and optional eBPF ELF for mkosi
 stage-image:
     ./scripts/stage-image.sh
 
@@ -74,7 +74,7 @@ vm version="1.0.0" *args:
 build-sysext name="sysext-ui" version="1.0.0" *args:
     GARDENWALL_IMAGE_VERSION={{version}} ./scripts/stage-image.sh
     [ -f image/mkosi.key ] && [ -f image/mkosi.crt ] || mkosi -C image genkey
-    sudo mkosi -C image/mkosi.images/{{name}} --distribution=alma --release=10 --output-directory=../../mkosi.output --image-version={{version}} --force build {{args}}
+    sudo mkosi -C image/mkosi.images/{{name}} --distribution=alma --release=10 --output-directory=../../mkosi.output --image-version={{version}} --verity-key=../../mkosi.key --verity-certificate=../../mkosi.crt --force build {{args}}
 
 # Inspect the resolved mkosi configuration
 mkosi-summary *args:
@@ -87,6 +87,8 @@ image-clean:
 # Validate checkpoint recovery, boot decisions and real nftables in a private network namespace
 integration: build
     python3 -B scripts/tests/installer.py
+    python3 -B scripts/tests/access.py
+    cargo test --offline --locked -p routerd --lib systemd::tests::private_bus_jobs_and_disconnect -- --ignored
     python3 scripts/tests/restart.py
     bash scripts/tests/boot-health.sh
     bash scripts/tests/netns.sh

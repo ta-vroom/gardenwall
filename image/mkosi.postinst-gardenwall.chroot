@@ -24,6 +24,11 @@ if ! grep -Eq '^[[:space:]]*/var/home[[:space:]]+/home([[:space:]]|$)' \
     semanage fcontext -N -a -e /home /var/home
 fi
 
+# Keep external root-key probes on the package timer. Resolver restarts
+# during commit and rollback must work when the WAN is offline. Unbound
+# still loads its persistent RFC 5011 anchor on every start.
+sed -i -E '/^(Wants|After)=unbound-anchor\.service$/d' /usr/lib/systemd/system/unbound.service
+
 semanage port -N -a -t ssh_port_t -p tcp 2222 || semanage port -N -m -t ssh_port_t -p tcp 2222
 
 if [ -f /etc/ssh/sshd_config ]; then

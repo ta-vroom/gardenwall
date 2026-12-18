@@ -40,7 +40,7 @@ export function renderApplyBanner(state: AppState): string {
       <div class="apply-banner-info">
         <span class="badge badge-wan">UNAPPLIED CHANGES</span>
         <span>
-          <strong>${escapeHtml(pendingCount)}</strong> saved ${pendingCount === 1 ? 'change' : 'changes'} pending — click <strong>Apply Changes</strong> to make ${pendingCount === 1 ? 'it' : 'them'} live. Confirm within 60 seconds to keep changes.
+          <strong>${escapeHtml(pendingCount)}</strong> saved ${pendingCount === 1 ? 'change' : 'changes'} pending — click <strong>Apply Changes</strong> to make ${pendingCount === 1 ? 'it' : 'them'} live.
         </span>
       </div>
       <div class="apply-banner-actions">
@@ -78,7 +78,7 @@ export function renderConfirmBanner(state: AppState): string {
         <span class="badge badge-wan">COMMIT-CONFIRM ACTIVE</span>
         <span class="confirm-timer-pill" data-confirm-timer="true">${escapeHtml(formatted)}</span>
         <span>
-          Revision <strong class="mono">#${escapeHtml(pending.revision)}</strong> is awaiting confirmation.
+          Revision <strong class="mono">#${escapeHtml(pending.revision)}</strong> is awaiting confirmation. Check LAN and internet access before confirming.
           Automatic rollback triggers when timer reaches <span class="mono">00:00</span>.
         </span>
       </div>

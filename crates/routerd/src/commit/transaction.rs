@@ -48,8 +48,6 @@ impl CommitManager {
                 match result {
                     Ok(_) => {
                         st.running = p.rollback_config;
-                        st.running_pkl = p.rollback_pkl;
-                        st.running_pkl_files = p.rollback_pkl_files;
                         st.current_revision = p.rollback_to_revision;
                         st.drift.clear();
                         st.last_applied_ms = now_unix_ms();

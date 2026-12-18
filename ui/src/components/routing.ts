@@ -5,6 +5,29 @@ import { renderCopyButton } from './shared.js';
 
 export function renderRouting(state: AppState): string {
   const cfg = getWorkingConfig(state);
+  const routes = cfg?.network?.routes ?? [];
+  const staticPanel = `
+    <section class="card">
+      <div class="card-header"><h2 class="card-title">Static routes</h2></div>
+      <div class="card-body">
+        ${cfg?.network ? `
+          <form id="add-static-route" class="toolbar-row">
+            <label>Interface <select name="interface" class="input" required>
+              ${Object.keys(cfg.interfaces).map(k => `<option>${escapeHtml(k)}</option>`).join('')}
+            </select></label>
+            <label>Destination <input name="destination" class="input mono" placeholder="0.0.0.0/0 or ::/0" required></label>
+            <label>Gateway <input name="gateway" class="input mono" placeholder="IP address" required></label>
+            <label>Metric <input name="metric" type="number" min="0" max="4294967295" value="100" class="input" required></label>
+            <button class="btn btn-primary" type="submit">Stage route</button>
+          </form>
+          ${routes.length ? routes.map((r,i) => `
+            <p><code>${escapeHtml(r.destination)} via ${escapeHtml(r.gateway)} on ${escapeHtml(r.interface)} (metric ${escapeHtml(r.metric)})</code>
+            <button class="btn btn-sm" data-remove-route="${i}">Remove</button></p>
+          `).join('') : '<p>No static routes configured.</p>'}
+        ` : '<p>Enable managed networking with routerctl to configure static routes.</p>'}
+      </div>
+    </section>`;
+  if (!state.advancedMode) return staticPanel;
   const runningRouting = state.running?.config.routing;
   const routing = cfg?.routing;
   const neighbors = routing?.neighbors ?? [];
@@ -17,9 +40,10 @@ export function renderRouting(state: AppState): string {
     '# No FRR configuration rendered yet';
 
   return `
+    ${staticPanel}
     <div class="kpi-grid">
       <div class="kpi-card">
-        <div class="kpi-label">Local ASN</div>
+        <div class="kpi-label">Local ASN · ${routing?.bgpEnabled ? 'Enabled' : 'Disabled'}</div>
         <div class="kpi-value">${routing ? escapeHtml(routing.asn) : '—'}</div>
         <div class="kpi-meta">BGP autonomous system</div>
       </div>
@@ -44,18 +68,19 @@ export function renderRouting(state: AppState): string {
       <div class="card-header">
         <div>
           <h2 class="card-title">BGP Speaker Settings</h2>
-          <div class="card-subtitle">Update local ASN or Router ID in the pending change set</div>
+          <div class="card-subtitle">Disabling BGP stops the daemon and keeps the saved peers and policies.</div>
         </div>
       </div>
       <div class="card-body">
         <form id="update-bgp-base-form" class="toolbar-row">
+          <label><input type="checkbox" name="bgpEnabled" ${routing?.bgpEnabled ? 'checked' : ''} /> Enable BGP</label>
           <div class="field" style="min-width: 160px;">
             <label for="bgp-asn-input">Local ASN</label>
-            <input id="bgp-asn-input" name="asn" type="number" min="1" class="input mono" value="${routing ? escapeHtml(routing.asn) : ''}" required />
+            <input id="bgp-asn-input" name="asn" type="number" min="0" max="4294967294" class="input mono" value="${routing?.asn || ''}" />
           </div>
           <div class="field" style="min-width: 200px;">
             <label for="bgp-router-id-input">Router ID</label>
-            <input id="bgp-router-id-input" name="routerId" class="input mono" value="${routing ? escapeHtml(routing.routerId) : ''}" required />
+            <input id="bgp-router-id-input" name="routerId" class="input mono" value="${routing?.routerId && routing.routerId !== '0.0.0.0' ? escapeHtml(routing.routerId) : ''}" />
           </div>
           <div class="field" style="align-self: flex-end;">
             <button type="submit" class="btn btn-primary btn-sm" ${state.studioBusy ? 'disabled' : ''}>

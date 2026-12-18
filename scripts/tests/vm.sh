@@ -34,7 +34,7 @@ StandardOutput=tty
 StandardError=tty
 TTYPath=/dev/ttyS0
 ExecStartPost=/usr/bin/echo GARDENWALL_VM_PASS
-ExecStopPost=-/usr/bin/journalctl -u gardenwall-routerd -u kea-dhcp4 -u unbound -u unbound-anchor -u gardenwall-unbound-state -u gardenwall-network -u systemd-networkd --no-pager -n 60
+ExecStopPost=-/usr/bin/journalctl -u gardenwall-routerd -u systemd-sysupdated -u frr -u chronyd -u kea-dhcp6 -u kea-dhcp4 -u unbound -u unbound-anchor -u gardenwall-unbound-state -u gardenwall-network -u systemd-networkd --no-pager -n 60
 ExecStopPost=/usr/bin/systemctl --no-block poweroff
 UNIT
 # A login prompt taking ownership of ttyS0 hangs up the test's stdout.

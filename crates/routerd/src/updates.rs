@@ -86,6 +86,7 @@ pub enum UpdateJobState {
     Running,
     Completed,
     Failed,
+    Canceled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,6 +148,15 @@ pub struct ApplyUpdateResult {
     pub requires_reboot: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct UpdateCanceled;
+impl std::fmt::Display for UpdateCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("update canceled")
+    }
+}
+impl std::error::Error for UpdateCanceled {}
+
 pub trait UpdateBackend: Send + Sync {
     fn mode(&self) -> DataplaneMode;
 
@@ -165,6 +175,7 @@ pub trait UpdateBackend: Send + Sync {
         component: &'a str,
         version: Option<&'a str>,
         progress_tx: mpsc::UnboundedSender<(u8, String)>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<ApplyUpdateResult>>;
 
     fn set_extension_enabled<'a>(
@@ -492,6 +503,7 @@ impl UpdateBackend for MockUpdateBackend {
         component: &'a str,
         version: Option<&'a str>,
         progress_tx: mpsc::UnboundedSender<(u8, String)>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<ApplyUpdateResult>> {
         Box::pin(async move {
             {
@@ -528,6 +540,9 @@ impl UpdateBackend for MockUpdateBackend {
             ));
             tokio::time::sleep(Duration::from_millis(5)).await;
 
+            if *cancel.borrow() {
+                return Err(UpdateCanceled.into());
+            }
             let requires_reboot = {
                 let mut st = self.state.lock().await;
                 if component == "host" {
@@ -702,210 +717,47 @@ pub fn parse_bless_status(output: &str) -> BlessStatus {
     }
 }
 
-pub fn parse_bootctl_slot(json_str: &str) -> (String, Option<String>) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return ("unknown".to_string(), None);
-    };
-    let entry_id = val
-        .get("selectedEntry")
-        .or_else(|| val.get("bootEntry"))
-        .or_else(|| val.get("entry"))
-        .and_then(|e| {
-            e.as_str()
-                .map(ToOwned::to_owned)
-                .or_else(|| {
-                    e.get("id")
-                        .and_then(|id| id.as_str())
-                        .map(ToOwned::to_owned)
-                })
-                .or_else(|| {
-                    e.get("title")
-                        .and_then(|t| t.as_str())
-                        .map(ToOwned::to_owned)
-                })
-        })
-        .or_else(|| {
-            val.get("entries")
-                .and_then(|arr| arr.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .find(|item| {
-                            item.get("isSelected")
-                                .and_then(|b| b.as_bool())
-                                .unwrap_or(false)
-                        })
-                        .and_then(|item| {
-                            item.get("id")
-                                .or_else(|| item.get("title"))
-                                .and_then(|s| s.as_str())
-                                .map(ToOwned::to_owned)
-                        })
-                })
-        });
-
-    let active_slot = match entry_id {
-        Some(ref s) => {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("slot-a") || lower.contains("slot_a") || lower.ends_with("-a") {
-                "A".to_string()
-            } else if lower.contains("slot-b") || lower.contains("slot_b") || lower.ends_with("-b")
-            {
-                "B".to_string()
-            } else {
-                s.clone()
-            }
+// efivarfs prefixes the UTF-16LE boot loader entry ID with four attribute bytes.
+fn selected_entry(bytes: &[u8]) -> Option<String> {
+    let (data, remainder) = bytes.get(4..)?.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let words = data
+        .iter()
+        .map(|b| u16::from_le_bytes(*b))
+        .take_while(|w| *w != 0)
+        .collect::<Vec<_>>();
+    let id = String::from_utf16(&words).ok()?;
+    if id.is_empty() {
+        return None;
+    }
+    let lower = id.to_ascii_lowercase();
+    for (slot, label) in [("a", "A"), ("b", "B")] {
+        if lower.contains(&format!("slot-{slot}"))
+            || lower.contains(&format!("slot_{slot}"))
+            || lower.ends_with(&format!("-{slot}"))
+        {
+            return Some(label.into());
         }
-        None => "unknown".to_string(),
-    };
-
-    (active_slot, None)
+    }
+    Some(id)
 }
 
-pub fn parse_sysext_status_json(json_str: &str) -> HashSet<String> {
-    let mut merged = HashSet::new();
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return merged;
-    };
-    let Some(arr) = val.as_array() else {
-        return merged;
-    };
-    for hierarchy in arr {
-        if let Some(exts) = hierarchy.get("extensions").and_then(|e| e.as_array()) {
-            for ext in exts {
-                if let Some(name) = ext.as_str() {
-                    if !name.is_empty() && name != "none" {
-                        merged.insert(name.to_string());
-                    }
-                } else if let Some(name) = ext.get("name").and_then(|n| n.as_str()) {
-                    if !name.is_empty() {
-                        merged.insert(name.to_string());
-                    }
-                }
-            }
+async fn merged_images(paths: &[&str]) -> Result<HashSet<String>> {
+    let mut names = HashSet::new();
+    for path in paths {
+        match tokio::fs::read_to_string(path).await {
+            Ok(text) => names.extend(
+                text.lines()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e).context(format!("reading {path}")),
         }
     }
-    merged
-}
-
-pub fn parse_sysupdate_components_json(json_str: &str) -> (bool, Vec<String>) {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return (false, Vec::new());
-    };
-    if let Some(obj) = val.as_object() {
-        let has_default = obj
-            .get("default")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let comps = obj
-            .get("components")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        item.as_str().map(ToOwned::to_owned).or_else(|| {
-                            item.get("name")
-                                .and_then(|n| n.as_str())
-                                .map(ToOwned::to_owned)
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        return (has_default, comps);
-    }
-    if let Some(arr) = val.as_array() {
-        let comps = arr
-            .iter()
-            .filter_map(|item| {
-                item.as_str().map(ToOwned::to_owned).or_else(|| {
-                    item.get("name")
-                        .and_then(|n| n.as_str())
-                        .map(ToOwned::to_owned)
-                })
-            })
-            .collect();
-        return (false, comps);
-    }
-    (false, Vec::new())
-}
-
-pub fn parse_sysupdate_list_json(
-    component: &str,
-    kind: ComponentKind,
-    json_str: &str,
-) -> Result<ComponentUpdateInfo> {
-    let val: serde_json::Value = serde_json::from_str(json_str)
-        .with_context(|| format!("invalid JSON from systemd-sysupdate list for {component}"))?;
-
-    let mut current_version = val
-        .get("current")
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-    let mut available_version = val
-        .get("available")
-        .or_else(|| val.get("newest"))
-        .and_then(|v| v.as_str())
-        .map(ToOwned::to_owned);
-
-    let versions_arr = val
-        .get("versions")
-        .and_then(|v| v.as_array())
-        .or_else(|| val.as_array());
-
-    if let Some(versions) = versions_arr {
-        if current_version.is_none() {
-            current_version = versions
-                .iter()
-                .find(|v| {
-                    v.get("installed")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false)
-                })
-                .and_then(|v| v.get("version").and_then(|s| s.as_str()))
-                .map(ToOwned::to_owned);
-        }
-        if available_version.is_none() {
-            let mut candidates: Vec<String> = versions
-                .iter()
-                .filter(|v| {
-                    v.get("available")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false)
-                        || v.get("newest").and_then(|b| b.as_bool()).unwrap_or(false)
-                })
-                .filter_map(|v| {
-                    v.get("version")
-                        .and_then(|s| s.as_str())
-                        .map(ToOwned::to_owned)
-                })
-                .collect();
-            candidates.sort_by(|a, b| cmp_versions(a, b));
-            available_version = candidates.pop();
-        }
-    }
-
-    let update_available = match (&current_version, &available_version) {
-        (Some(cur), Some(avail)) => cmp_versions(cur, avail) == Ordering::Less,
-        (None, Some(_)) => true,
-        _ => false,
-    };
-
-    let requires_reboot = component == "host";
-    let description = match kind {
-        ComponentKind::Os => "Gardenwall base OS image".to_string(),
-        ComponentKind::Sysext => format!("System extension {component}"),
-        ComponentKind::Confext => format!("Configuration extension {component}"),
-    };
-
-    Ok(ComponentUpdateInfo {
-        component: component.to_string(),
-        kind,
-        current_version,
-        available_version,
-        update_available,
-        requires_reboot,
-        description,
-    })
+    Ok(names)
 }
 
 #[derive(Debug, Clone)]
@@ -1236,19 +1088,12 @@ impl RealUpdateBackend {
     }
 
     async fn refresh_kind(kind: ExtensionKind) -> Result<()> {
-        match kind {
-            ExtensionKind::Sysext => {
-                Self::run_cmd(
-                    "systemd-sysext",
-                    &["refresh", "--image-policy=root=verity+signed"],
-                )
-                .await?;
-            }
-            ExtensionKind::Confext => {
-                Self::run_cmd("systemd-confext", &["refresh", "--mutable=auto"]).await?;
-            }
-        }
-        Ok(())
+        use crate::systemd::{Action, Unit};
+        let unit = match kind {
+            ExtensionKind::Sysext => Unit::Sysext,
+            ExtensionKind::Confext => Unit::Confext,
+        };
+        unit.apply(Action::ReloadOrRestart).await
     }
 
     async fn component_kind(&self, component: &str) -> ComponentKind {
@@ -1310,17 +1155,9 @@ impl UpdateBackend for RealUpdateBackend {
                     }
                 };
 
-            let (active_slot, bootctl_staged) =
-                match Self::run_cmd("bootctl", &["status", "--json=short"]).await {
-                    Ok(out) => parse_bootctl_slot(&out),
-                    Err(e) => {
-                        tracing::debug!("bootctl status unavailable: {e:#}");
-                        ("unknown".to_string(), None)
-                    }
-                };
-
-            let staged_in_mem = self.staged_os_version.lock().await.clone();
-            let staged_os_version = staged_in_mem.or(bootctl_staged);
+            let active_slot=tokio::fs::read("/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f").await.ok()
+                .and_then(|data|selected_entry(&data)).unwrap_or_else(||"unknown".into());
+            let staged_os_version = self.staged_os_version.lock().await.clone();
             let reboot_required = staged_os_version.is_some();
 
             Ok(SystemSlotInfo {
@@ -1339,23 +1176,12 @@ impl UpdateBackend for RealUpdateBackend {
 
     fn list_extensions(&self) -> BoxFuture<'_, Result<Vec<InstalledExtension>>> {
         Box::pin(async move {
-            let sysext_merged =
-                match Self::run_cmd("systemd-sysext", &["status", "--json=short"]).await {
-                    Ok(out) => parse_sysext_status_json(&out),
-                    Err(e) => {
-                        tracing::debug!("systemd-sysext status unavailable: {e:#}");
-                        HashSet::new()
-                    }
-                };
-            let confext_merged =
-                match Self::run_cmd("systemd-confext", &["status", "--json=short"]).await {
-                    Ok(out) => parse_sysext_status_json(&out),
-                    Err(e) => {
-                        tracing::debug!("systemd-confext status unavailable: {e:#}");
-                        HashSet::new()
-                    }
-                };
-
+            let sysext_merged = merged_images(&[
+                "/usr/.systemd-sysext/extensions",
+                "/opt/.systemd-sysext/extensions",
+            ])
+            .await?;
+            let confext_merged = merged_images(&["/etc/.systemd-confext/confexts"]).await?;
             let mut all =
                 scan_extension_dir(&self.extensions_dir, ExtensionKind::Sysext, &sysext_merged);
             all.extend(scan_extension_dir(
@@ -1370,54 +1196,40 @@ impl UpdateBackend for RealUpdateBackend {
 
     fn check_updates(&self) -> BoxFuture<'_, Result<Vec<ComponentUpdateInfo>>> {
         Box::pin(async move {
-            let comps_out = Self::run_cmd(
-                "/usr/lib/systemd/systemd-sysupdate",
-                &["components", "--json=short"],
-            )
-            .await?;
-            let (has_default, named) = parse_sysupdate_components_json(&comps_out);
-
             let mut results = Vec::new();
-            let mut seen_host = false;
-
-            if has_default && !named.iter().any(|c| c == "host") {
-                if let Ok(out) = Self::run_cmd(
-                    "/usr/lib/systemd/systemd-sysupdate",
-                    &["list", "--json=short"],
-                )
-                .await
-                {
-                    if let Ok(info) = parse_sysupdate_list_json("host", ComponentKind::Os, &out) {
-                        results.push(info);
-                        seen_host = true;
+            let mut first_error = None;
+            for (component, target) in crate::systemd::sysupdate::targets().await? {
+                let kind = self.component_kind(&component).await;
+                match target.versions().await {
+                    Ok((current_version, available_version)) => {
+                        let description = match kind {
+                            ComponentKind::Os => "Gardenwall base OS image".to_string(),
+                            ComponentKind::Sysext => format!("System extension {component}"),
+                            ComponentKind::Confext => {
+                                format!("Configuration extension {component}")
+                            }
+                        };
+                        results.push(ComponentUpdateInfo {
+                            requires_reboot: component == "host",
+                            component,
+                            kind,
+                            current_version,
+                            update_available: available_version.is_some(),
+                            available_version,
+                            description,
+                        });
                     }
-                }
-            }
-
-            for comp in named {
-                if comp == "host" && seen_host {
-                    continue;
-                }
-                let kind = self.component_kind(&comp).await;
-                let comp_flag = format!("--component={comp}");
-                match Self::run_cmd(
-                    "/usr/lib/systemd/systemd-sysupdate",
-                    &[&comp_flag, "list", "--json=short"],
-                )
-                .await
-                {
-                    Ok(out) => match parse_sysupdate_list_json(&comp, kind, &out) {
-                        Ok(info) => results.push(info),
-                        Err(e) => {
-                            tracing::warn!(component = %comp, "failed parsing sysupdate list: {e:#}");
-                        }
-                    },
                     Err(e) => {
-                        tracing::warn!(component = %comp, "failed querying sysupdate list: {e:#}");
+                        tracing::warn!("update check for {component}: {e:#}");
+                        first_error.get_or_insert(e);
                     }
                 }
             }
-
+            if results.is_empty() {
+                if let Some(err) = first_error {
+                    return Err(err);
+                }
+            }
             Ok(results)
         })
     }
@@ -1427,64 +1239,17 @@ impl UpdateBackend for RealUpdateBackend {
         component: &'a str,
         version: Option<&'a str>,
         progress_tx: mpsc::UnboundedSender<(u8, String)>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<ApplyUpdateResult>> {
         Box::pin(async move {
             let _ = progress_tx.send((10, format!("Starting update for {component}...")));
 
-            let mut use_component_flag = true;
-            if component == "host" {
-                if let Ok(comps_out) = Self::run_cmd(
-                    "/usr/lib/systemd/systemd-sysupdate",
-                    &["components", "--json=short"],
-                )
-                .await
-                {
-                    let (has_default, named) = parse_sysupdate_components_json(&comps_out);
-                    if has_default && !named.iter().any(|c| c == "host") {
-                        use_component_flag = false;
-                    }
-                }
-            }
-
-            let mut args: Vec<String> = Vec::new();
-            if use_component_flag {
-                args.push(format!("--component={component}"));
-            }
-            args.push("update".to_string());
-            if let Some(ver) = version {
-                args.push(ver.to_string());
-            }
-
-            let _ = progress_tx.send((30, format!("Downloading and verifying {component}...")));
-            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            Self::run_cmd("/usr/lib/systemd/systemd-sysupdate", &arg_refs).await?;
-
-            // Determine applied version from sysupdate list or requested version.
+            let target = crate::systemd::sysupdate::targets()
+                .await?
+                .remove(component)
+                .context("unknown sysupdate target")?;
+            let applied_version = target.apply(version, &progress_tx, cancel).await?;
             let kind = self.component_kind(component).await;
-            let list_out = if use_component_flag {
-                let comp_flag = format!("--component={component}");
-                Self::run_cmd(
-                    "/usr/lib/systemd/systemd-sysupdate",
-                    &[&comp_flag, "list", "--json=short"],
-                )
-                .await
-                .ok()
-            } else {
-                Self::run_cmd(
-                    "/usr/lib/systemd/systemd-sysupdate",
-                    &["list", "--json=short"],
-                )
-                .await
-                .ok()
-            };
-            let detected_version = list_out
-                .and_then(|out| parse_sysupdate_list_json(component, kind, &out).ok())
-                .and_then(|info| info.current_version.or(info.available_version));
-            let applied_version = version
-                .map(ToOwned::to_owned)
-                .or(detected_version)
-                .unwrap_or_else(|| "latest".to_string());
-
             if component == "host" {
                 *self.staged_os_version.lock().await = Some(applied_version.clone());
                 let _ = progress_tx.send((
@@ -1506,7 +1271,7 @@ impl UpdateBackend for RealUpdateBackend {
             Self::refresh_kind(ext_kind).await?;
 
             let _ = progress_tx.send((85, "Reloading systemd units...".to_string()));
-            Self::run_cmd("systemctl", &["daemon-reload"]).await?;
+            crate::systemd::reload_manager().await?;
 
             let plugins = scan_plugins_dir(&self.plugins_dir);
             for plugin in plugins {
@@ -1516,7 +1281,7 @@ impl UpdateBackend for RealUpdateBackend {
                 if matches_plugin {
                     for unit in plugin.systemd_units {
                         let _ = progress_tx.send((92, format!("Restarting {unit}...")));
-                        Self::run_cmd("systemctl", &["restart", &unit]).await?;
+                        crate::systemd::restart_extension(&unit).await?;
                     }
                 }
             }
@@ -1551,17 +1316,7 @@ impl UpdateBackend for RealUpdateBackend {
     }
 
     fn schedule_reboot(&self, delay_secs: u64) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let on_active = format!("--on-active={delay_secs}s");
-            if Self::run_cmd("systemd-run", &[&on_active, "systemctl", "reboot"])
-                .await
-                .is_ok()
-            {
-                return Ok(());
-            }
-            Self::run_cmd("shutdown", &["-r", "+0"]).await?;
-            Ok(())
-        })
+        Box::pin(async move { crate::systemd::schedule_reboot(delay_secs).await })
     }
 
     fn list_plugins(&self) -> BoxFuture<'_, Result<Vec<PluginManifest>>> {
@@ -1596,6 +1351,7 @@ struct UpdateManagerState {
     checked_at_unix_ms: Option<u64>,
     cached_components: Vec<ComponentUpdateInfo>,
     next_job_seq: u64,
+    cancel: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 pub struct UpdateManager {
@@ -1614,6 +1370,7 @@ impl UpdateManager {
                 checked_at_unix_ms: None,
                 cached_components: Vec::new(),
                 next_job_seq: 1,
+                cancel: None,
             })),
         }
     }
@@ -1690,6 +1447,19 @@ impl UpdateManager {
         Ok(false)
     }
 
+    pub async fn cancel_update(&self, id: &str) -> Result<()> {
+        let st = self.state.lock().await;
+        let current = st.active_job.as_ref().context("no active update")?;
+        if current.job_id != id || current.state != UpdateJobState::Running {
+            bail!("update is no longer active")
+        }
+        st.cancel
+            .as_ref()
+            .context("update cannot be canceled")?
+            .send(true)
+            .context("update has already finished")
+    }
+
     pub async fn start_apply(
         &self,
         component: String,
@@ -1721,6 +1491,7 @@ impl UpdateManager {
             )));
         }
 
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         let job = {
             let mut st = self.state.lock().await;
             if st
@@ -1745,6 +1516,7 @@ impl UpdateManager {
                 started_at_unix_ms: started_at,
                 finished_at_unix_ms: None,
             };
+            st.cancel = Some(cancel_tx);
             st.active_job = Some(job.clone());
             job
         };
@@ -1789,13 +1561,12 @@ impl UpdateManager {
             });
 
             let apply_res = backend
-                .apply_update(&component, version.as_deref(), progress_tx)
+                .apply_update(&component, version.as_deref(), progress_tx, cancel_rx)
                 .await;
             let _ = fwd_handle.await;
 
             match apply_res {
                 Ok(result) => {
-                    let refreshed_updates = backend.check_updates().await.ok();
                     {
                         let mut st = state.lock().await;
                         if let Some(ref mut j) = st.active_job {
@@ -1807,10 +1578,20 @@ impl UpdateManager {
                                 j.finished_at_unix_ms = Some(now_unix_ms());
                             }
                         }
-                        if let Some(comps) = refreshed_updates {
-                            st.checked_at_unix_ms = Some(now_unix_ms());
-                            st.cached_components = comps;
+                        // Report completion immediately, even when remote metadata
+                        // servers have gone offline after the download.
+                        if let Some(info) = st
+                            .cached_components
+                            .iter_mut()
+                            .find(|c| c.component == result.component)
+                        {
+                            info.current_version = Some(result.version.clone());
+                            if info.available_version.as_ref() == Some(&result.version) {
+                                info.available_version = None;
+                                info.update_available = false;
+                            }
                         }
+                        st.checked_at_unix_ms = None;
                     }
                     commit.emit_event(RouterEvent::UpdateCompleted {
                         job_id,
@@ -1835,11 +1616,19 @@ impl UpdateManager {
                         let mut st = state.lock().await;
                         if let Some(ref mut j) = st.active_job {
                             if j.job_id == job_id {
-                                j.state = UpdateJobState::Failed;
+                                j.state = if err.is::<UpdateCanceled>() {
+                                    UpdateJobState::Canceled
+                                } else {
+                                    UpdateJobState::Failed
+                                };
                                 j.message = err_msg.clone();
                                 j.finished_at_unix_ms = Some(now_unix_ms());
                             }
                         }
+                    }
+                    if err.is::<UpdateCanceled>() {
+                        commit.emit_event(RouterEvent::UpdateCanceled { job_id, component });
+                        return;
                     }
                     commit.emit_event(RouterEvent::UpdateFailed {
                         job_id,
@@ -1924,29 +1713,17 @@ mod tests {
         types::{DataplaneBackend, RouterConfig},
     };
 
-    fn config_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("config")
-    }
-
     fn make_commit() -> Arc<CommitManager> {
-        let dir = config_dir();
-        let (cfg, src) = RouterConfig::load_from_pkl_sync(dir.join("router.pkl"), &dir).unwrap();
+        let cfg = RouterConfig::sample();
         let backend = Arc::new(TestBackend::new());
         Arc::new(CommitManager::new(
             cfg,
-            src,
             backend as Arc<dyn DataplaneBackend>,
-            dir,
         ))
     }
 
     #[test]
-    fn parses_os_release_and_bless_boot_and_bootctl() {
+    fn parses_os_release_bless_status_and_efi_entry() {
         let os_raw = r#"
 # comment
 ID=gardenwall
@@ -1972,32 +1749,14 @@ SYSEXT_LEVEL='1.2'
         assert_eq!(parse_bless_status("bad"), BlessStatus::Bad);
         assert_eq!(parse_bless_status("something-else"), BlessStatus::Unknown);
 
-        let (slot, _) = parse_bootctl_slot(r#"{"selectedEntry":{"id":"gardenwall-slot-b.conf"}}"#);
-        assert_eq!(slot, "B");
-        let (slot2, _) = parse_bootctl_slot("not json");
-        assert_eq!(slot2, "unknown");
-    }
-
-    #[test]
-    fn parses_sysext_status_and_sysupdate_json() {
-        let sysext_json = r#"[{"hierarchy":"/usr","extensions":["gardenwall-ui","gardenwall-plugin-wireguard"],"since":"2026-01-01"}]"#;
-        let merged = parse_sysext_status_json(sysext_json);
-        assert!(merged.contains("gardenwall-ui"));
-        assert!(merged.contains("gardenwall-plugin-wireguard"));
-        assert_eq!(merged.len(), 2);
-
-        let comps_json = r#"{"default":true,"components":["gardenwall-ui"]}"#;
-        let (has_default, comps) = parse_sysupdate_components_json(comps_json);
-        assert!(has_default);
-        assert_eq!(comps, vec!["gardenwall-ui"]);
-
-        let list_json = r#"{"current":"1.0.0","available":"1.0.2","versions":[{"version":"1.0.2","available":true,"newest":true},{"version":"1.0.0","installed":true}]}"#;
-        let info =
-            parse_sysupdate_list_json("gardenwall-ui", ComponentKind::Sysext, list_json).unwrap();
-        assert_eq!(info.current_version.as_deref(), Some("1.0.0"));
-        assert_eq!(info.available_version.as_deref(), Some("1.0.2"));
-        assert!(info.update_available);
-        assert!(!info.requires_reboot);
+        let mut bytes = vec![7, 0, 0, 0];
+        bytes.extend(
+            "gardenwall-slot-b.conf\0"
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes),
+        );
+        assert_eq!(selected_entry(&bytes).as_deref(), Some("B"));
+        assert_eq!(selected_entry(&bytes[..5]), None);
     }
 
     #[test]
@@ -2076,6 +1835,42 @@ SYSEXT_LEVEL='1.2'
             read_ui_version_file(Some(&ui_dir)).as_deref(),
             Some("2.3.4")
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_scoped_to_current_job() {
+        let mgr = UpdateManager::new(Arc::new(MockUpdateBackend::new()), make_commit());
+        let job = mgr.start_apply("host".into(), None).await.unwrap();
+        assert!(mgr.cancel_update("stale").await.is_err());
+        mgr.cancel_update(&job.job_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let status = mgr.updates().await.active_job.unwrap();
+                if status.state != UpdateJobState::Running {
+                    assert_eq!(status.state, UpdateJobState::Canceled);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(mgr.cancel_update(&job.job_id).await.is_err());
+        assert!(!mgr.status().await.unwrap().slot.reboot_required);
+    }
+
+    #[tokio::test]
+    async fn merge_status_combines_hierarchies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("extensions");
+        std::fs::write(&file, "ui\nplugin\nui\n").unwrap();
+        let names = merged_images(&[
+            file.to_str().unwrap(),
+            tmp.path().join("absent").to_str().unwrap(),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(names, HashSet::from(["ui".into(), "plugin".into()]));
     }
 
     #[tokio::test]

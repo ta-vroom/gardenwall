@@ -1,0 +1,11 @@
+[Unit]
+Description=Gardenwall PPPoE uplink
+After=systemd-networkd.service
+ConditionPathExists=/run/gardenwall-access/ppp
+
+[Service]
+ExecStartPre=/usr/sbin/modprobe pppoe
+ExecStart=/usr/sbin/pppd nodetach file /run/gardenwall-access/ppp
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=5

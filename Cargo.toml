@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/routerd-common",
     "crates/routerd",
+    "crates/routerctl",
 ]
 exclude = ["crates/routerd-ebpf"]
 

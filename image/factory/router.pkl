@@ -1,0 +1,22 @@
+amends "schema.pkl"
+
+import "interfaces.pkl" as ifaceCfg
+import "routing.pkl" as routingCfg
+import "firewall.pkl" as firewallCfg
+import "system.pkl" as systemCfg
+
+interfaces = ifaceCfg.interfaces
+routing = routingCfg.routing
+xdpBlocklist = firewallCfg.xdpBlocklist
+firewallRules = firewallCfg.firewallRules
+snatRules = firewallCfg.snatRules
+system = systemCfg.system
+
+network = new {
+  pools = new {
+    new { interface = "lan0"; start = "10.10.0.100"; end = "10.10.0.199" }
+  }
+  dns = new { "lan0" }
+  records = new { new { hostname = "router.home.arpa"; address = "10.10.0.1" } }
+  ntpServers = new { "pool.ntp.org" }
+}

@@ -28,8 +28,6 @@ export function renderChangesDrawer(state: AppState): string {
   const pendingCount = hasCandidate ? countPendingChanges(diff) : 0;
   const hasPendingConfirm = Boolean(state.status?.pending_confirm);
 
-  const runningPkl = state.diff?.running_pkl ?? state.running?.pkl_source ?? '';
-  const candidatePkl = state.diff?.candidate_pkl ?? state.candidate?.pkl_source ?? runningPkl;
   const runArt = state.diff?.running_artifacts;
   const candArt = state.diff?.candidate_artifacts;
 
@@ -46,7 +44,7 @@ export function renderChangesDrawer(state: AppState): string {
                   : '<span class="badge badge-accept">CLEAN</span>'
               }
             </div>
-            <div class="card-subtitle">Git-style working diff between running config and staged candidate</div>
+            <div class="card-subtitle">Compare the running configuration with staged changes</div>
           </div>
           <button type="button" class="btn btn-sm" data-action="close-changes-drawer">Close</button>
         </div>
@@ -76,17 +74,6 @@ export function renderChangesDrawer(state: AppState): string {
                   </div>
                 </div>
 
-                <div class="card">
-                  <div class="card-header">
-                    <div>
-                      <h3 class="card-title">Git-Style Config Diff (<span class="mono">router.pkl</span>)</h3>
-                      <div class="card-subtitle">Running vs staged candidate</div>
-                    </div>
-                  </div>
-                  <div class="card-body">
-                    ${renderUnifiedLines(runningPkl, candidatePkl, 'No textual Pkl differences.')}
-                  </div>
-                </div>
 
                 ${
                   state.advancedMode && runArt && candArt
@@ -132,10 +119,11 @@ export function renderChangesDrawer(state: AppState): string {
                 class="select"
                 ${!hasCandidate ? 'disabled' : ''}
               >
-                <option value="" ${state.confirmTimeoutSecs === null ? 'selected' : ''}>Immediate (no rollback timer)</option>
+                <option value="" ${state.confirmTimeoutSecs === null ? 'selected' : ''}>Automatic (recommended)</option>
+                <option value="0" ${state.confirmTimeoutSecs === 0 ? 'selected' : ''}>Immediate (no rollback timer)</option>
                 <option value="15" ${state.confirmTimeoutSecs === 15 ? 'selected' : ''}>15 seconds</option>
                 <option value="30" ${state.confirmTimeoutSecs === 30 ? 'selected' : ''}>30 seconds</option>
-                <option value="60" ${state.confirmTimeoutSecs === 60 ? 'selected' : ''}>60 seconds (recommended)</option>
+                <option value="60" ${state.confirmTimeoutSecs === 60 ? 'selected' : ''}>60 seconds</option>
                 <option value="300" ${state.confirmTimeoutSecs === 300 ? 'selected' : ''}>300 seconds</option>
               </select>
             </div>

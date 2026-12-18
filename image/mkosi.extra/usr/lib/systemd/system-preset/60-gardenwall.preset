@@ -3,6 +3,7 @@ enable gardenwall-ssh-hostkeys.service
 enable gardenwall-boot-health.service
 enable gardenwall-routerd.service
 enable systemd-sysext.service
+enable systemd-confext.service
 enable frr.service
 enable chronyd.service
 enable irqbalance.service
@@ -13,6 +14,7 @@ disable kea-dhcp6.service
 disable kea-dhcp-ddns.service
 disable kea-ctrl-agent.service
 enable unbound.service
+enable unbound-anchor.timer
 disable lldpd.service
 disable sshd-keygen.service
 disable sshd-keygen.target

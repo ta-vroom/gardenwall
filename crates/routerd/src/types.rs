@@ -139,6 +139,8 @@ pub struct SystemCfg {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouterConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<crate::network::Network>,
     pub interfaces: BTreeMap<String, InterfaceCfg>,
     pub routing: RoutingCfg,
     #[serde(default)]
@@ -201,10 +203,18 @@ pub struct BgpRouteMapCfg {
     pub rules: Vec<BgpRouteMapRuleCfg>,
 }
 
+fn unset_router_id() -> String {
+    "0.0.0.0".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RoutingCfg {
+    #[serde(default)]
+    pub bgp_enabled: bool,
+    #[serde(default)]
     pub asn: u32,
+    #[serde(default = "unset_router_id")]
     pub router_id: String,
     #[serde(default)]
     pub neighbors: Vec<BgpNeighborCfg>,
@@ -315,6 +325,8 @@ pub struct FastpathIfaceStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DataplaneTelemetry {
+    #[serde(default)]
+    pub traffic: Option<crate::network::monitor::Sample>,
     pub mode: DataplaneMode,
     pub xdp_stats: XdpStatsSnapshot,
     pub blocklist_entries: Vec<BlocklistEntryStat>,

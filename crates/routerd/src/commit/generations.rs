@@ -162,7 +162,7 @@ impl Store {
                 );
                 let r: Record = ciborium::from_reader(bytes)?;
                 ensure!(
-                    r.version == 1 && seq == cat.sequence + 1 && r.parent == hex::encode(cat.tip),
+                    r.version == 2 && seq == cat.sequence + 1 && r.parent == hex::encode(cat.tip),
                     "broken generation chain at {seq}"
                 );
                 cat.apply(r, *blake3::hash(bytes).as_bytes());
@@ -209,9 +209,7 @@ impl Store {
             data.extend(chunk);
         }
         ensure!(data.len() == m.bytes, "truncated generation");
-        let (config, pkl_files): (RouterConfig, BTreeMap<String, String>) =
-            ciborium::from_reader(&data[..])?;
-        config.validate()?;
+        let config = RouterConfig::from_cbor(&data)?;
         Ok(HistoryEntry {
             revision: id,
             timestamp_unix_ms: info.timestamp_unix_ms,
@@ -219,12 +217,7 @@ impl Store {
             confirmed: info.confirmed,
             git_commit: None,
             summary: info.summary.clone(),
-            pkl_source: pkl_files
-                .get("router.pkl")
-                .context("missing router.pkl")?
-                .clone(),
             config,
-            pkl_files,
         })
     }
 
@@ -241,7 +234,7 @@ impl Store {
                 !cat.entries.contains_key(&entry.revision),
                 "duplicate generation"
             );
-            let data = encode((&entry.config, &entry.pkl_files))?;
+            let data = entry.config.to_cbor()?;
             ensure!(
                 data.len() <= MAX_BYTES,
                 "configuration bundle exceeds 64 MiB"
@@ -277,7 +270,7 @@ impl Store {
             None
         };
         let record = Record {
-            version: 1,
+            version: 2,
             timestamp: if new {
                 entry.timestamp_unix_ms
             } else {
@@ -315,7 +308,6 @@ impl CommitManager {
     pub(crate) async fn restore_generations(
         dir: PathBuf,
         backend: Arc<dyn DataplaneBackend>,
-        config_dir: PathBuf,
     ) -> Result<Self> {
         let (store, entry, next) = tokio::task::spawn_blocking(move || -> Result<_> {
             let store = Store::open(&dir)?;
@@ -330,17 +322,11 @@ impl CommitManager {
             Ok((store, entry, next))
         })
         .await??;
-        let mut mgr = Self::new(
-            entry.config.clone(),
-            entry.pkl_source.clone(),
-            backend,
-            config_dir,
-        );
+        let mut mgr = Self::new(entry.config.clone(), backend);
         {
             let mut st = mgr.state.lock().await;
             st.current_revision = entry.revision;
             st.next_revision = next;
-            st.running_pkl_files = entry.pkl_files.clone();
             st.history = vec![entry];
         }
         mgr.generations = Some(Arc::new(Mutex::new(store)));
@@ -348,11 +334,7 @@ impl CommitManager {
     }
 
     pub(crate) async fn initialize_generations(&mut self, dir: PathBuf) -> Result<()> {
-        let mut initial = self.state.lock().await.history[0].clone();
-        initial.pkl_files = crate::config::collect_pkl_files(&self.allowed_config_dir)?;
-        initial
-            .pkl_files
-            .insert("router.pkl".into(), initial.pkl_source.clone());
+        let initial = self.state.lock().await.history[0].clone();
         let store = tokio::task::spawn_blocking(move || Store::create(&dir, &initial)).await??;
         self.generations = Some(Arc::new(Mutex::new(store)));
         Ok(())
@@ -408,11 +390,10 @@ mod tests {
     use crate::dataplane::MockDataplane;
 
     fn fixture() -> HistoryEntry {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
-        let (config, pkl_source) =
-            RouterConfig::load_from_pkl_sync(dir.join("router.pkl"), &dir).unwrap();
-        let mut pkl_files = snapshot_pkl_files(&dir, &pkl_source);
-        pkl_files.insert("large.pkl".into(), "// repeated Pkl comment\n".repeat(4000));
+        let mut config = crate::types::RouterConfig::sample();
+        config.xdp_blocklist = (0..4096)
+            .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+            .collect();
         HistoryEntry {
             revision: 1,
             timestamp_unix_ms: 1234,
@@ -421,8 +402,6 @@ mod tests {
             git_commit: None,
             summary: HistorySummary::from_config(&config),
             config,
-            pkl_source,
-            pkl_files,
         }
     }
 
@@ -455,7 +434,7 @@ mod tests {
         assert_eq!(restored.history(), history);
         assert_eq!(restored.catalog.active, 1);
         assert!(restored.load(2).unwrap().confirmed);
-        assert_eq!(restored.load(2).unwrap().pkl_files, e.pkl_files);
+        assert_eq!(restored.load(2).unwrap().config, e.config);
         assert_eq!(
             fs::metadata(dir.join("manifest.key"))
                 .unwrap()
@@ -510,13 +489,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("store");
         let e = fixture();
-        let config_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
-        let mut mgr = CommitManager::new(
-            e.config.clone(),
-            e.pkl_source,
-            Arc::new(MockDataplane::new()),
-            config_dir,
-        );
+        let mut mgr = CommitManager::new(e.config.clone(), Arc::new(MockDataplane::new()));
         mgr.initialize_generations(dir.clone()).await.unwrap();
         let mut next = e.config.clone();
         next.routing.asn += 1;

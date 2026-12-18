@@ -35,6 +35,7 @@ function renderActiveJobCard(job: UpdateJobStatus | null | undefined): string {
           <div class="progress-bar-fill" style="width: ${escapeHtml(pct)}%;"></div>
         </div>
         <div class="card-subtitle" style="margin-top: 8px;">
+          ${pct < 75 ? `<button type="button" class="btn btn-secondary" data-action="cancel-update" data-job-id="${escapeHtml(job.job_id)}">Cancel update</button>` : ''}
           ${escapeHtml(job.message || 'Applying update…')}
         </div>
       </div>

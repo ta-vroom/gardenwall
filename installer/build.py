@@ -64,14 +64,6 @@ def payload(source, dest, tmp):
     units = subprocess.check_output(["dump.erofs", "--ls", "--path=/usr/lib/systemd/system", root])
     if b"gardenwall-test.service" in units:
         raise ValueError("Refusing to package a VM test image")
-    config = dest / "config"
-    config.mkdir()
-    for filename in ("router", "schema", "interfaces", "system", "firewall", "routing"):
-        name = filename + ".pkl"
-        (config / name).write_bytes(read("/usr/share/gardenwall/config/" + name))
-    interfaces = (config / "interfaces.pkl").read_text()
-    if not all(f'device = "eth{i}"' in interfaces for i in (0, 1)):
-        raise ValueError("Installer expects factory eth0 and eth1 device mappings")
 
 
 def build(alma, image, output):

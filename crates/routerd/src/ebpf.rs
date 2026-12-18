@@ -24,7 +24,7 @@ use std::{
 pub struct EbpfController {
     bpf: Mutex<Ebpf>,
     pin_path: PathBuf,
-    attached_ifaces: Mutex<BTreeSet<String>>,
+    attached_ifaces: Mutex<BTreeMap<String, u32>>,
 }
 
 impl EbpfController {
@@ -59,18 +59,12 @@ impl EbpfController {
         Ok(Self {
             bpf: Mutex::new(bpf),
             pin_path,
-            attached_ifaces: Mutex::new(BTreeSet::new()),
+            attached_ifaces: Mutex::new(BTreeMap::new()),
         })
     }
 
     /// Ensure `router_xdp` is attached (and its BPF link pinned) on every configured interface.
-    pub fn attach_interfaces(&self, cfg: &RouterConfig) -> Result<()> {
-        let desired_devs: BTreeSet<String> = cfg
-            .interfaces
-            .values()
-            .map(|iface| iface.device.clone())
-            .collect();
-
+    pub fn attach_interfaces(&self, indices: &BTreeMap<String, u32>) -> Result<()> {
         let mut attached = self
             .attached_ifaces
             .lock()
@@ -86,8 +80,18 @@ impl EbpfController {
             .try_into()
             .context("'router_xdp' is not an XDP program")?;
 
-        for dev in desired_devs {
-            if attached.contains(&dev) {
+        // A recreated VLAN or tunnel can reuse its name with a different index.
+        for (dev, index) in attached.iter() {
+            if indices.get(dev) != Some(index) {
+                let pin = self.pin_path.join(format!("xdp_link_{dev}"));
+                if pin.exists() {
+                    std::fs::remove_file(pin)?;
+                }
+            }
+        }
+        attached.retain(|dev, index| indices.get(dev) == Some(index));
+        for (dev, index) in indices {
+            if attached.get(dev) == Some(index) {
                 continue;
             }
 
@@ -106,7 +110,7 @@ impl EbpfController {
                                 "updated pinned XDP link on {dev} at {}",
                                 link_pin_path.display()
                             );
-                            attached.insert(dev);
+                            attached.insert(dev.clone(), *index);
                             continue;
                         }
                         Err(e) => {
@@ -165,7 +169,7 @@ impl EbpfController {
                 }
             }
 
-            attached.insert(dev);
+            attached.insert(dev.clone(), *index);
         }
 
         Ok(())
@@ -341,6 +345,7 @@ impl EbpfController {
         };
 
         Ok(DataplaneTelemetry {
+            traffic: crate::network::monitor::sample(cfg),
             mode: DataplaneMode::Real,
             xdp_stats,
             blocklist_entries,

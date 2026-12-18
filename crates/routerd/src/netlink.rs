@@ -102,7 +102,7 @@ fn parse_interface_cidr(s: &str) -> Result<(Ipv4Addr, u8)> {
     Ok((ip, prefix_len))
 }
 
-fn extract_ipv4_addr(msg: &AddressMessage) -> Option<(Ipv4Addr, u8)> {
+pub(crate) fn extract_ipv4_addr(msg: &AddressMessage) -> Option<(Ipv4Addr, u8)> {
     if msg.header.family != AddressFamily::Inet {
         return None;
     }
@@ -379,4 +379,16 @@ pub async fn check_interfaces(cfg: &RouterConfig) -> Result<()> {
     .await;
     task.abort();
     result
+}
+
+pub(crate) async fn watch(wake: &tokio::sync::Notify) -> Result<()> {
+    use futures::StreamExt;
+    use rtnetlink::MulticastGroup::{Ipv4Ifaddr, Ipv4Route, Ipv6Ifaddr, Ipv6Route, Link};
+    let (driver, _handle, mut events) =
+        rtnetlink::new_multicast_connection(&[Link, Ipv4Ifaddr, Ipv6Ifaddr, Ipv4Route, Ipv6Route])?;
+    wake.notify_one();
+    tokio::select! {
+        _=driver=>bail!("routing socket closed"),
+        _=async{while events.next().await.is_some(){wake.notify_one();}}=>bail!("routing event stream ended"),
+    }
 }

@@ -1,5 +1,5 @@
 use crate::{
-    commit::{CommitManager, HistoryEntryInfo, PendingConfirmInfo, RouterEvent},
+    commit::{CommitManager, CommitPolicy, HistoryEntryInfo, PendingConfirmInfo, RouterEvent},
     config::ConfigDiff,
     types::{
         ApplyReport, DataplaneMode, DataplaneTelemetry, PacketSimRequest, PacketSimResult,
@@ -162,44 +162,35 @@ async fn get_status(State(state): State<AppState>) -> Json<StatusResponse> {
 struct RunningResponse {
     revision: u64,
     config: RouterConfig,
-    pkl_source: String,
 }
 
 async fn get_running(State(state): State<AppState>) -> Json<RunningResponse> {
-    let (revision, config, pkl_source) = state.commit.running().await;
-    Json(RunningResponse {
-        revision,
-        config,
-        pkl_source,
-    })
+    let (revision, config) = state.commit.running().await;
+    Json(RunningResponse { revision, config })
 }
 
 #[derive(Debug, Serialize)]
 struct CandidateResponse {
     config: RouterConfig,
-    pkl_source: String,
 }
 
 async fn get_candidate(
     State(state): State<AppState>,
 ) -> Result<Json<CandidateResponse>, (StatusCode, Json<ErrorResponse>)> {
     match state.commit.candidate().await {
-        Some((config, pkl_source)) => Ok(Json(CandidateResponse { config, pkl_source })),
+        Some(config) => Ok(Json(CandidateResponse { config })),
         None => Err(err_resp(StatusCode::NOT_FOUND, "no candidate staged")),
     }
 }
 
 #[derive(Debug, Deserialize)]
 struct StageCandidateRequest {
-    pkl_path: Option<String>,
-    pkl_source: Option<String>,
     config: Option<RouterConfig>,
 }
 
 #[derive(Debug, Serialize)]
 struct StageCandidateResponse {
     config: RouterConfig,
-    pkl_source: String,
     diff: ConfigDiff,
 }
 
@@ -209,23 +200,12 @@ async fn post_candidate(
 ) -> Result<Json<StageCandidateResponse>, (StatusCode, Json<ErrorResponse>)> {
     let res = if let Some(cfg) = req.config {
         state.commit.stage_config(cfg).await
-    } else if let Some(source) = req.pkl_source {
-        state.commit.stage_pkl_source_with_source(&source).await
-    } else if let Some(path) = req.pkl_path {
-        state.commit.stage_pkl_path_with_source(&path).await
     } else {
-        return Err(err_resp(
-            StatusCode::BAD_REQUEST,
-            "either config, pkl_path, or pkl_source must be provided",
-        ));
+        return Err(err_resp(StatusCode::BAD_REQUEST, "config is required"));
     };
 
     match res {
-        Ok((config, pkl_source, diff)) => Ok(Json(StageCandidateResponse {
-            config,
-            pkl_source,
-            diff,
-        })),
+        Ok((config, diff)) => Ok(Json(StageCandidateResponse { config, diff })),
         Err(e) => Err(err_resp(StatusCode::BAD_REQUEST, format!("{e:#}"))),
     }
 }
@@ -250,8 +230,6 @@ async fn delete_candidate(
 struct DiffResponse {
     has_candidate: bool,
     diff: ConfigDiff,
-    running_pkl: String,
-    candidate_pkl: Option<String>,
     running_artifacts: RenderedArtifacts,
     candidate_artifacts: Option<RenderedArtifacts>,
 }
@@ -267,42 +245,65 @@ async fn get_diff(
     Ok(Json(DiffResponse {
         has_candidate: snap.has_candidate,
         diff: snap.diff,
-        running_pkl: snap.running_pkl,
-        candidate_pkl: snap.candidate_pkl,
         running_artifacts: snap.running_artifacts,
         candidate_artifacts: snap.candidate_artifacts,
     }))
 }
 
+#[derive(Clone)]
+struct TcpConnection {
+    accepted: tokio::time::Instant,
+    port: Option<u16>,
+}
+
+impl
+    axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, tokio::net::TcpListener>>
+    for TcpConnection
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, tokio::net::TcpListener>) -> Self {
+        Self {
+            accepted: tokio::time::Instant::now(),
+            port: stream.io().local_addr().ok().map(|addr| addr.port()),
+        }
+    }
+}
+
+type Connection = Option<axum::Extension<axum::extract::ConnectInfo<TcpConnection>>>;
+
 #[derive(Debug, Default, Deserialize)]
 struct CommitRequest {
+    config: Option<RouterConfig>,
     confirm_timeout_secs: Option<u64>,
     message: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct CommitResponse {
+    policy: CommitPolicy,
     revision: u64,
     pending_confirm: Option<PendingConfirmInfo>,
     apply_report: ApplyReport,
 }
 
 async fn post_commit(
+    connection: Connection,
     State(state): State<AppState>,
     body: Bytes,
-) -> Result<Json<CommitResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let req: CommitRequest = parse_optional_json(&body)?;
-    let timeout = req
-        .confirm_timeout_secs
-        .filter(|&s| s > 0)
-        .map(Duration::from_secs);
+    let timeout = req.confirm_timeout_secs.map(Duration::from_secs);
 
     let outcome = {
         // A disconnected HTTP client must not cancel an in-flight transaction.
         let manager = state.commit.clone();
-        tokio::spawn(async move { manager.commit(timeout, req.message).await })
-            .await
-            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        let port = connection.and_then(|c| c.port);
+        tokio::spawn(async move {
+            manager
+                .commit_with_policy(timeout, req.message, port, req.config)
+                .await
+        })
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     }
     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
 
@@ -312,11 +313,20 @@ async fn post_commit(
             .emit_event(RouterEvent::TelemetryUpdated { telemetry });
     }
 
-    Ok(Json(CommitResponse {
+    let mut response = Json(CommitResponse {
+        policy: outcome.policy,
         revision: outcome.revision,
         pending_confirm: outcome.pending_confirm,
         apply_report: outcome.apply_report,
-    }))
+    })
+    .into_response();
+    if outcome.policy == CommitPolicy::ReconnectAndVerify {
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Serialize)]
@@ -325,13 +335,30 @@ struct ConfirmResponse {
     revision: u64,
 }
 
+#[derive(Default, Deserialize)]
+struct ConfirmRequest {
+    revision: Option<u64>,
+    #[serde(default)]
+    reconnect: bool,
+}
+
 async fn post_confirm(
+    connection: Connection,
     State(state): State<AppState>,
+    body: Bytes,
 ) -> Result<Json<ConfirmResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let req: ConfirmRequest = parse_optional_json(&body)?;
+    let automatic = if req.reconnect {
+        let conn = connection
+            .ok_or_else(|| err_resp(StatusCode::BAD_REQUEST, "TCP connection required"))?;
+        crate::commit::Verification::Reconnect(conn.accepted)
+    } else {
+        crate::commit::Verification::Manual
+    };
     let revision = {
         // A disconnected HTTP client must not cancel an in-flight transaction.
         let manager = state.commit.clone();
-        tokio::spawn(async move { manager.confirm().await })
+        tokio::spawn(async move { manager.confirm_checked(req.revision, automatic).await })
             .await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     }
@@ -391,6 +418,25 @@ async fn get_history(State(state): State<AppState>) -> Json<HistoryResponse> {
         current_revision,
         revisions,
     })
+}
+
+async fn diagnostics(
+    State(state): State<AppState>,
+    Json(probe): Json<crate::network::monitor::Probe>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorResponse>)> {
+    probe
+        .validate()
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    if state.commit.backend().mode() == DataplaneMode::Mock {
+        return Ok(Json(
+            serde_json::json!({"success":false,"output":"Network diagnostics require a real dataplane."}),
+        ));
+    }
+    probe
+        .run()
+        .await
+        .map(Json)
+        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))
 }
 
 async fn get_telemetry(
@@ -475,6 +521,18 @@ async fn post_system_updates_apply(
             Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, msg))
         }
     }
+}
+
+async fn post_cancel_update(
+    State(state): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<ErrorResponse>)> {
+    state
+        .updates
+        .cancel_update(&id)
+        .await
+        .map_err(|e| err_resp(StatusCode::CONFLICT, e.to_string()))?;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({"job_id":id}))))
 }
 
 fn map_extension_err(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
@@ -642,12 +700,17 @@ pub fn build_router_with_updates(
             "/api/v1/candidate",
             post(post_candidate).delete(delete_candidate),
         )
+        .route("/api/v1/diagnostics", post(diagnostics))
         .route("/api/v1/commit", post(post_commit))
         .route("/api/v1/confirm", post(post_confirm))
         .route("/api/v1/rollback", post(post_rollback))
         .route(
             "/api/v1/system/updates/check",
             post(post_system_updates_check),
+        )
+        .route(
+            "/api/v1/system/updates/{id}/cancel",
+            post(post_cancel_update),
         )
         .route(
             "/api/v1/system/updates/apply",
@@ -722,9 +785,12 @@ pub async fn serve_tcp(addr: SocketAddr, router: Router) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed binding TCP listener on {addr}"))?;
     tracing::info!(%addr, "HTTP/WS API listening on TCP");
-    axum::serve(listener, router)
-        .await
-        .context("axum TCP server exited with error")
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<TcpConnection>(),
+    )
+    .await
+    .context("axum TCP server exited with error")
 }
 
 pub async fn serve_unix(path: &Path, router: Router) -> anyhow::Result<()> {
@@ -766,24 +832,12 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    fn config_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("config")
-    }
-
     fn make_commit_manager() -> (Arc<CommitManager>, Arc<TestBackend>) {
-        let dir = config_dir();
-        let (cfg, src) = RouterConfig::load_from_pkl_sync(dir.join("router.pkl"), &dir).unwrap();
+        let cfg = RouterConfig::sample();
         let backend = Arc::new(TestBackend::new());
         let mgr = Arc::new(CommitManager::new(
             cfg,
-            src,
             Arc::clone(&backend) as Arc<dyn DataplaneBackend>,
-            dir,
         ));
         (mgr, backend)
     }
@@ -793,6 +847,73 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
         (status, val)
+    }
+
+    #[tokio::test]
+    async fn automatic_commit_requires_fresh_tcp_and_matching_revision() {
+        let (mgr, _) = make_commit_manager();
+        let app = build_router(mgr.clone(), None, None);
+        let mut cfg = mgr.running().await.1;
+        cfg.firewall_rules[0].action = crate::types::Action::Drop;
+        let connection = || {
+            axum::extract::ConnectInfo(TcpConnection {
+                accepted: tokio::time::Instant::now(),
+                port: Some(2222),
+            })
+        };
+        let stale = connection();
+        mgr.stage_config(cfg.clone()).await.unwrap();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/commit")
+                    .extension(stale.clone())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.headers()[header::CONNECTION], "close");
+        let (_, body) = read_json(resp).await;
+        assert_eq!(body["policy"], "reconnect_and_verify");
+        assert_eq!(body["pending_confirm"]["revision"], 2);
+        let verify = |conn: axum::extract::ConnectInfo<TcpConnection>, revision| {
+            app.clone().oneshot(
+                Request::post("/api/v1/confirm")
+                    .extension(conn)
+                    .body(Body::from(
+                        json!({"revision":revision,"reconnect":true}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            verify(stale, 2).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            verify(connection(), 3).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            verify(connection(), 2).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(mgr.status().await.pending_confirm.is_none());
+
+        cfg.firewall_rules[0].action = crate::types::Action::Accept;
+        cfg.snat_rules.clear();
+        mgr.stage_config(cfg).await.unwrap();
+        let outcome = mgr
+            .commit_with_policy(None, None, Some(2222), None)
+            .await
+            .unwrap();
+        assert_eq!(outcome.policy, CommitPolicy::ManualConfirm);
+        assert!(outcome.pending_confirm.unwrap().remaining_secs >= 119);
+        assert_eq!(
+            verify(connection(), 3).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     #[tokio::test]
@@ -820,7 +941,7 @@ mod tests {
                     .method(Method::POST)
                     .uri("/api/v1/candidate")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"pkl_source":"x"}"#))
+                    .body(Body::from(r#"{}"#))
                     .unwrap(),
             )
             .await
@@ -844,7 +965,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-        // Correct Bearer token staging invalid Pkl -> 400
+        // Correct Bearer token staging without a config -> 400
         let resp = app
             .clone()
             .oneshot(
@@ -853,7 +974,7 @@ mod tests {
                     .uri("/api/v1/candidate")
                     .header(header::AUTHORIZATION, "Bearer secret-token")
                     .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"pkl_source":"not valid pkl {{"}"#))
+                    .body(Body::from(r#"{}"#))
                     .unwrap(),
             )
             .await
@@ -868,15 +989,9 @@ mod tests {
         let (mgr, _backend) = make_commit_manager();
         let app = build_router(mgr, Some("tok".into()), None);
 
-        let valid_pkl = r#"
-amends "schema.pkl"
-interfaces {
-  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan"; fastPath = true }
-  ["lan0"] { device = "eth1"; addresses = new { "10.10.0.1/24" }; zone = "lan" }
-}
-routing { asn = 65077; routerId = "10.10.0.1" }
-xdpBlocklist = new { "198.51.100.0/24" }
-"#;
+        let mut proposed = crate::types::RouterConfig::sample();
+        proposed.routing.asn = 65077;
+        proposed.routing.bgp_enabled = true;
         // 1. Stage candidate
         let resp = app
             .clone()
@@ -887,7 +1002,7 @@ xdpBlocklist = new { "198.51.100.0/24" }
                     .header(header::AUTHORIZATION, "Bearer tok")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&json!({ "pkl_source": valid_pkl })).unwrap(),
+                        serde_json::to_vec(&json!({ "config": proposed })).unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1086,6 +1201,7 @@ xdpBlocklist = new { "198.51.100.0/24" }
         // Protected endpoints require Bearer auth
         for (method, uri, json_body) in [
             (Method::POST, "/api/v1/system/updates/check", None),
+            (Method::POST, "/api/v1/system/updates/test-job/cancel", None),
             (
                 Method::POST,
                 "/api/v1/system/updates/apply",
@@ -1260,14 +1376,9 @@ xdpBlocklist = new { "198.51.100.0/24" }
         assert_eq!(wg["version"], "0.1.0");
 
         // Stage and commit with confirm_timeout to create pending_confirm
-        let valid_pkl = r#"
-amends "schema.pkl"
-interfaces {
-  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan"; fastPath = true }
-  ["lan0"] { device = "eth1"; addresses = new { "10.10.0.1/24" }; zone = "lan" }
-}
-routing { asn = 65088; routerId = "10.10.0.1" }
-"#;
+        let mut proposed = crate::types::RouterConfig::sample();
+        proposed.routing.asn = 65088;
+        proposed.routing.bgp_enabled = true;
         let _ = app
             .clone()
             .oneshot(
@@ -1277,7 +1388,7 @@ routing { asn = 65088; routerId = "10.10.0.1" }
                     .header(header::AUTHORIZATION, "Bearer sys-tok")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&json!({ "pkl_source": valid_pkl })).unwrap(),
+                        serde_json::to_vec(&json!({ "config": proposed })).unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1334,9 +1445,9 @@ routing { asn = 65088; routerId = "10.10.0.1" }
     }
 
     #[tokio::test]
-    async fn stage_structured_config_round_trips_and_exposes_diff_pkl() {
+    async fn stage_structured_config_exposes_diff() {
         let (mgr, _backend) = make_commit_manager();
-        let (_, mut cfg, _) = mgr.running().await;
+        let (_, mut cfg) = mgr.running().await;
         cfg.xdp_blocklist.push("198.18.0.0/15".to_string());
 
         let app = build_router(mgr, None, None);
@@ -1356,10 +1467,6 @@ routing { asn = 65088; routerId = "10.10.0.1" }
             .unwrap();
         let (status, body) = read_json(resp).await;
         assert_eq!(status, StatusCode::OK, "body={body}");
-        assert!(body["pkl_source"]
-            .as_str()
-            .unwrap()
-            .contains("198.18.0.0/15"));
         assert_eq!(body["diff"]["xdp_blocklist"]["added"][0], "198.18.0.0/15");
 
         let diff_resp = app
@@ -1368,10 +1475,6 @@ routing { asn = 65088; routerId = "10.10.0.1" }
             .unwrap();
         let (d_status, d_body) = read_json(diff_resp).await;
         assert_eq!(d_status, StatusCode::OK);
-        assert!(d_body["running_pkl"].is_string());
-        assert!(d_body["candidate_pkl"]
-            .as_str()
-            .unwrap()
-            .contains("198.18.0.0/15"));
+        assert_eq!(d_body["has_candidate"], true);
     }
 }

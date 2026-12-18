@@ -70,6 +70,7 @@ export function countPendingChanges(diff: ConfigDiff | null): number {
   countSection(diff.snat_rules ?? diff.snatRules);
   if (diff.routing && typeof diff.routing === 'object') {
     const r = diff.routing as Record<string, unknown>;
+    if (r.bgp_enabled_changed) count += 1;
     if (r.asn_changed) count += 1;
     if (r.router_id_changed) count += 1;
     if (Array.isArray(r.neighbors_added)) count += r.neighbors_added.length;
@@ -79,7 +80,7 @@ export function countPendingChanges(diff: ConfigDiff | null): number {
   }
   if (diff.default_input_policy) count += 1;
   if (diff.default_forward_policy) count += 1;
-  return count > 0 ? count : 1;
+  return Math.max(count, diff.changes?.length ?? 0, 1);
 }
 
 export function createInitialState(hasToken: boolean): AppState {
@@ -101,12 +102,10 @@ export function createInitialState(hasToken: boolean): AppState {
     lastSimRequest: null,
     simLoading: false,
     simError: null,
-    editorSource: '',
-    editorDirty: false,
     studioError: null,
     studioBusy: false,
     commitMessage: '',
-    confirmTimeoutSecs: 60,
+    confirmTimeoutSecs: null,
     pendingRemainingSecs: null,
     authModalOpen: false,
     authError: null,
@@ -164,6 +163,9 @@ export class AppStore {
   }
 
   private setState(patch: Partial<AppState>): void {
+    if (patch.telemetry?.traffic && this.state.telemetry?.traffic) {
+      patch.previousTraffic = this.state.telemetry.traffic;
+    }
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) {
       listener(this.state);
@@ -214,32 +216,6 @@ export class AppStore {
 
   setActiveTab(tab: NavTab): void {
     this.setState({ activeTab: tab });
-  }
-
-  setEditorSource(source: string, notify: boolean = true): void {
-    const baseSource =
-      (this.state.status?.has_candidate && this.state.candidate?.pkl_source) ||
-      this.state.running?.pkl_source ||
-      '';
-    const patch: Partial<AppState> = {
-      editorSource: source,
-      editorDirty: source !== baseSource,
-      studioError: null,
-    };
-    if (notify) {
-      this.setState(patch);
-    } else {
-      this.state = { ...this.state, ...patch };
-    }
-  }
-
-  resetEditorToRunning(): void {
-    const runningPkl = this.state.running?.pkl_source ?? '';
-    this.setState({
-      editorSource: runningPkl,
-      editorDirty: false,
-      studioError: null,
-    });
   }
 
   setCommitMessage(message: string, notify: boolean = true): void {
@@ -492,6 +468,10 @@ export class AppStore {
         await this.refreshAll();
         break;
       }
+      case 'update_canceled':
+        this.addToast('info', 'Update canceled', String(event.component ?? ''));
+        await this.refreshAll();
+        break;
       case 'update_failed': {
         const comp = String(event.component ?? 'component');
         const errMsg = typeof event.error === 'string' ? event.error : 'Update job failed';
@@ -559,7 +539,7 @@ export class AppStore {
         this.api.getHealth(),
         this.api.getStatus(),
         this.api.getRunning(),
-        this.api.getCandidate().catch(() => ({ config: null, pkl_source: null })),
+        this.api.getCandidate().catch(() => ({ config: null })),
         this.api.getDiff(),
         this.api.getHistory(),
         this.api.getTelemetry(),
@@ -577,11 +557,6 @@ export class AppStore {
             this.pluginImporter,
           )
         : this.state.loadedPlugins;
-
-      const shouldUpdateEditor = !this.state.editorDirty;
-      const nextEditorSource = shouldUpdateEditor
-        ? (status.has_candidate && candidate.pkl_source ? candidate.pkl_source : running.pkl_source)
-        : this.state.editorSource;
 
       const remaining = computeRemainingSecs(status.pending_confirm);
       if (status.pending_confirm) {
@@ -604,7 +579,6 @@ export class AppStore {
         systemUpdates,
         plugins: nextPlugins,
         loadedPlugins,
-        editorSource: nextEditorSource,
         pendingRemainingSecs: remaining,
         hasToken: Boolean(this.api.getToken()),
         authModalOpen: shouldPromptAuth ? true : this.state.authModalOpen,
@@ -641,28 +615,11 @@ export class AppStore {
     }
   }
 
-  async stageCandidate(pklSource?: string): Promise<boolean> {
-    const source = pklSource ?? this.state.editorSource;
-    this.setState({ studioBusy: true, studioError: null });
-    try {
-      await this.api.stageCandidate({ pkl_source: source });
-      this.setState({ editorDirty: false, studioBusy: false, studioError: null });
-      await this.refreshAll();
-      this.addToast('success', 'Candidate staged', 'Review the diff and artifacts before committing.');
-      return true;
-    } catch (err) {
-      const msg = this.handleError(err, 'Stage candidate');
-      this.setState({ studioBusy: false, studioError: msg });
-      this.addToast('error', 'Failed to stage candidate', msg);
-      return false;
-    }
-  }
-
   async stageConfig(config: RouterConfig, successTitle: string = 'Change staged'): Promise<boolean> {
     this.setState({ studioBusy: true, studioError: null });
     try {
       await this.api.stageCandidate({ config });
-      this.setState({ editorDirty: false, studioBusy: false, studioError: null });
+      this.setState({ studioBusy: false, studioError: null });
       await this.refreshAll();
       const detail = this.state.advancedMode
         ? 'Review pending changes to apply & commit.'
@@ -682,7 +639,6 @@ export class AppStore {
     try {
       await this.api.discardCandidate();
       this.setState({
-        editorDirty: false,
         studioBusy: false,
         studioError: null,
         changesDrawerOpen: false,
@@ -702,26 +658,36 @@ export class AppStore {
     this.setState({ studioBusy: true, studioError: null });
     try {
       const req: { confirm_timeout_secs?: number; message?: string } = {};
-      if (timeout && timeout > 0) {
+      if (timeout !== null) {
         req.confirm_timeout_secs = timeout;
       }
       if (this.state.commitMessage.trim()) {
         req.message = this.state.commitMessage.trim();
       }
       const res = await this.api.commit(req);
+      let pending = res.pending_confirm;
+      if (pending && res.policy === 'reconnect_and_verify') {
+        this.addToast('info', 'Checking router access on a new connection…');
+        try {
+          const result = await this.api.confirm(res.revision, true);
+          if (result.confirmed && result.revision === res.revision) pending = null;
+        } catch {
+          // A pooled socket, lost connection or drift must leave rollback armed.
+          this.addToast('warning', 'Could not verify router access', 'Check connectivity before confirming manually.');
+        }
+      }
       this.setState({
         studioBusy: false,
         studioError: null,
         commitMessage: '',
-        editorDirty: false,
         changesDrawerOpen: false,
       });
       await this.refreshAll();
-      if (res.pending_confirm) {
+      if (pending) {
         this.addToast(
           'warning',
           `Committed revision #${res.revision} (confirm pending)`,
-          `Confirm within ${res.pending_confirm.remaining_secs}s or automatic rollback will run.`,
+          `Confirm within ${pending.remaining_secs}s or automatic rollback will run.`,
         );
       } else {
         this.addToast('success', `Committed revision #${res.revision}`);
@@ -738,7 +704,9 @@ export class AppStore {
   async confirmCommit(): Promise<boolean> {
     this.setState({ studioBusy: true });
     try {
-      const res = await this.api.confirm();
+      const revision = this.state.status?.pending_confirm?.revision;
+      if (revision === undefined) throw new Error('No pending revision');
+      const res = await this.api.confirm(revision);
       this.setState({ studioBusy: false, pendingRemainingSecs: null });
       await this.refreshAll();
       this.addToast('success', `Revision #${res.revision} confirmed`);
@@ -755,7 +723,7 @@ export class AppStore {
     this.setState({ studioBusy: true });
     try {
       const res = await this.api.rollback(revision !== undefined ? { revision } : {});
-      this.setState({ studioBusy: false, editorDirty: false, pendingRemainingSecs: null });
+      this.setState({ studioBusy: false, pendingRemainingSecs: null });
       await this.refreshAll();
       this.addToast('warning', `Rolled back to revision #${res.rolled_back_to}`);
       return true;
@@ -764,6 +732,18 @@ export class AppStore {
       this.setState({ studioBusy: false });
       this.addToast('error', 'Rollback failed', msg);
       return false;
+    }
+  }
+
+  async diagnose(tool: string, target: string): Promise<void> {
+    this.setState({ probe: { tool, target, output: 'Running…', pending: true } });
+    try {
+      const result = await this.api.diagnose(tool, target);
+      const output = result.output || (result.success ? 'Complete' : 'No response');
+      this.setState({ probe: { tool, target, output, pending: false } });
+    } catch (err) {
+      const output = this.handleError(err, 'Diagnostics');
+      this.setState({ probe: { tool, target, output, pending: false } });
     }
   }
 
@@ -799,6 +779,15 @@ export class AppStore {
       this.setState({ updateBusy: false });
       this.addToast('error', 'Update check failed', msg);
       return false;
+    }
+  }
+
+  async cancelUpdate(id: string): Promise<void> {
+    try {
+      await this.api.cancelSystemUpdate(id);
+      this.addToast('info', 'Cancellation requested');
+    } catch (err) {
+      this.addToast('error', 'Could not cancel update', this.handleError(err, 'Cancel update'));
     }
   }
 

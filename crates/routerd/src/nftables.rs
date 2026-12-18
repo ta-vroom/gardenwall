@@ -19,14 +19,26 @@ pub fn render_nftables_script(cfg: &RouterConfig) -> String {
          flush table inet gardenwall_filter\n",
     );
 
+    if let Some(n) = &cfg.network {
+        n.edge(cfg, &mut s);
+    }
     s.push_str("table ip gardenwall_nat {\n");
+    if let Some(n) = &cfg.network {
+        n.dnat(cfg, &mut s);
+    }
     s.push_str(" chain postrouting {\n");
     s.push_str("  type nat hook postrouting priority srcnat; policy accept;\n");
     for n in &cfg.snat_rules {
         let dev = cfg
             .interfaces
             .get(&n.outbound_interface)
-            .map(|iface| iface.device.as_str())
+            .map(|iface| {
+                cfg.network
+                    .as_ref()
+                    .map_or(iface.device.as_str(), |network| {
+                        network.wan_device(cfg, &n.outbound_interface)
+                    })
+            })
             .unwrap_or(n.outbound_interface.as_str());
         let _ = writeln!(
             s,
@@ -153,8 +165,10 @@ mod tests {
         );
 
         RouterConfig {
+            network: None,
             interfaces,
             routing: RoutingCfg {
+                bgp_enabled: true,
                 asn: 65001,
                 router_id: "10.10.0.1".to_string(),
                 neighbors: vec![],

@@ -3,7 +3,7 @@ Verify=yes
 
 [Source]
 Type=url-file
-Path=https://github.com/ta-vroom/gardenwall/releases/latest/download/
+Path=https://github.com/ta-vroom/gardentools/releases/latest/download/
 MatchPattern=gardenwall-plugin-example_@v_%a.raw.zst
 
 [Target]

@@ -55,7 +55,10 @@ LAN
 chown root:kea /etc/kea
 chmod 0750 /etc/kea
 sed "s/@LAN@/$lan/g" /usr/lib/gardenwall/kea-dhcp4.conf >/etc/kea/kea-dhcp4.conf
-chown root:kea /etc/kea/kea-dhcp4.conf
-chmod 0640 /etc/kea/kea-dhcp4.conf
+chown root:kea /etc/kea/kea-dhcp{4,6}.conf
+chmod 0640 /etc/kea/kea-dhcp{4,6}.conf
 restorecon -RF /etc/kea
+# Chronyd sandboxes writable paths before it starts. A fresh /var lacks its drift directory.
+install -d -m 0750 -o chrony -g chrony /var/lib/chrony
+restorecon -RF /var/lib/chrony
 touch /run/gardenwall-network-ready

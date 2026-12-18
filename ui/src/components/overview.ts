@@ -9,7 +9,7 @@ export function renderOverview(state: AppState): string {
   const status = state.status;
 
   const ifaceEntries = cfg ? Object.entries(cfg.interfaces) : [];
-  const neighbors = cfg?.routing.neighbors ?? [];
+  const neighbors = cfg?.routing.bgpEnabled ? cfg.routing.neighbors : [];
 
   return `
     <div class="card">
@@ -84,6 +84,23 @@ export function renderOverview(state: AppState): string {
       </div>
     </div>
 
+    ${renderTraffic(state)}
+    <div class="card">
+      <div class="card-header"><h3 class="card-title">Network diagnostics</h3></div>
+      <div class="card-body">
+        <form id="diagnostics" class="toolbar-row">
+          <select class="input" aria-label="Diagnostic" name="tool">
+            ${Object.entries({ping: 'Ping', traceroute: 'Traceroute', dns: 'DNS lookup', route: 'Route lookup'})
+              .map(([key,label]) => `<option value="${key}" ${state.probe?.tool === key ? 'selected' : ''}>${label}</option>`).join('')}
+          </select>
+          <input class="input mono" aria-label="Target" name="target" required maxlength="253"
+            placeholder="IP address or DNS name for lookup" value="${escapeHtml(state.probe?.target ?? '')}">
+          <button class="btn btn-primary" type="submit" ${state.probe?.pending ? 'disabled' : ''}>Run</button>
+        </form>
+        ${state.probe ? `<pre aria-live="polite" class="code-block">${escapeHtml(state.probe.output)}</pre>` : ''}
+      </div>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <div class="card-header">
@@ -130,9 +147,9 @@ export function renderOverview(state: AppState): string {
             <h3 class="card-title">BGP Summary</h3>
             <div class="card-subtitle">
               ${
-                cfg
+                cfg?.routing.bgpEnabled
                   ? `AS <span class="mono">${escapeHtml(cfg.routing.asn)}</span> · Router ID <span class="mono">${escapeHtml(cfg.routing.routerId)}</span>`
-                  : '—'
+                  : 'Disabled'
               }
             </div>
           </div>
@@ -169,4 +186,33 @@ export function renderOverview(state: AppState): string {
       </div>
     </div>
   `;
+}
+
+function renderTraffic(state: AppState): string {
+  const now = state.telemetry?.traffic;
+  if (!now?.links.length) return '';
+  const previous = state.previousTraffic;
+  const elapsed = previous ? now.timestamp - previous.timestamp : 0;
+  const rate = (bytes: number, before?: number) => {
+    if (elapsed <= 0 || before === undefined || bytes < before) return '—';
+    return ((bytes - before) * 8 / elapsed / 1000).toFixed(2);
+  };
+  return `<div class="card">
+    <div class="card-header">
+      <h3 class="card-title">Interface traffic</h3>
+      <span class="card-subtitle">Receive / transmit</span>
+    </div>
+    <div class="table-wrap"><table>
+      <thead><tr><th>Device</th><th>Mbit/s</th><th>Bytes</th><th>Packets</th><th>Drops</th><th>Errors</th></tr></thead>
+      <tbody>${now.links.map(link => {
+        const last = previous?.links.find(x => x.device === link.device);
+        return `<tr><td>${escapeHtml(link.device)}</td>
+          <td>${rate(link.rxBytes, last?.rxBytes)} / ${rate(link.txBytes, last?.txBytes)}</td>
+          <td>${formatNumber(link.rxBytes)} / ${formatNumber(link.txBytes)}</td>
+          <td>${formatNumber(link.rxPackets)} / ${formatNumber(link.txPackets)}</td>
+          <td>${formatNumber(link.rxDrops)} / ${formatNumber(link.txDrops)}</td>
+          <td>${formatNumber(link.rxErrors)} / ${formatNumber(link.txErrors)}</td></tr>`;
+      }).join('')}</tbody>
+    </table></div>
+  </div>`;
 }

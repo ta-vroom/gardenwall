@@ -188,8 +188,8 @@ export class GardenwallApiClient {
     return this.request<CommitResponse>('POST', '/api/v1/commit', req);
   }
 
-  confirm(): Promise<ConfirmResponse> {
-    return this.request<ConfirmResponse>('POST', '/api/v1/confirm', {});
+  confirm(revision?: number, reconnect = false): Promise<ConfirmResponse> {
+    return this.request<ConfirmResponse>('POST', '/api/v1/confirm', { revision, reconnect });
   }
 
   rollback(req: RollbackRequest = {}): Promise<RollbackResponse> {
@@ -198,6 +198,10 @@ export class GardenwallApiClient {
 
   getHistory(): Promise<HistoryResponse> {
     return this.request<HistoryResponse>('GET', '/api/v1/history');
+  }
+
+  diagnose(tool: string, target: string): Promise<{success: boolean; output: string}> {
+    return this.request('POST', '/api/v1/diagnostics', { tool, target });
   }
 
   getTelemetry(): Promise<DataplaneTelemetry> {
@@ -218,6 +222,10 @@ export class GardenwallApiClient {
 
   checkSystemUpdates(): Promise<SystemUpdatesResponse> {
     return this.request<SystemUpdatesResponse>('POST', '/api/v1/system/updates/check');
+  }
+
+  cancelSystemUpdate(id: string): Promise<{ job_id: string }> {
+    return this.request('POST', `/api/v1/system/updates/${encodeURIComponent(id)}/cancel`);
   }
 
   applySystemUpdate(req: ApplyUpdateRequest): Promise<ApplyUpdateResponse> {

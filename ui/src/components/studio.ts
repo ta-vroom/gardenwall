@@ -1,4 +1,4 @@
-import type { AppState, ConfigDiff } from '../types.js';
+import { changeLabels, type AppState, type ConfigDiff } from '../types.js';
 import { computeLineDiff, escapeHtml } from '../utils.js';
 
 function formatDiffValue(val: unknown): string {
@@ -70,7 +70,7 @@ function renderDiffSectionBody(val: unknown): string {
 
 export function renderStructuredDiff(diff: ConfigDiff | null): string {
   if (!diff) {
-    return '<div class="notice">No candidate diff available. Edit the Pkl config and click <strong>Stage Candidate</strong>.</div>';
+    return '<div class="notice">Stage a change in the console or with routerctl to review it here.</div>';
   }
 
   const orderedKeys = [
@@ -85,8 +85,15 @@ export function renderStructuredDiff(diff: ConfigDiff | null): string {
     'snatRules',
   ];
 
-  const seen = new Set<string>(['has_changes']);
+  const seen = new Set<string>(['has_changes', 'changes']);
   const sections: Array<{ key: string; label: string; value: unknown }> = [];
+
+  if (diff.changes?.length) {
+    const labels = diff.changes.map(change => change.kind === 'tcp_input'
+      ? `TCP input on port ${change.port}`
+      : changeLabels[change.kind] ?? change.kind);
+    sections.push({ key: 'changes', label: 'Affected settings', value: labels });
+  }
 
   const labelMap: Record<string, string> = {
     summary: 'Summary',
@@ -185,57 +192,32 @@ export function renderStudio(state: AppState): string {
   const candidateNft = diffResp?.candidate_artifacts?.nftables_script ?? null;
 
   const timeouts: Array<{ value: string; label: string }> = [
-    { value: '', label: 'None (immediate confirm)' },
+    { value: '', label: 'Automatic (recommended)' },
+    { value: '0', label: 'Immediate (no rollback timer)' },
     { value: '15', label: '15 seconds' },
     { value: '30', label: '30 seconds' },
-    { value: '60', label: '60 seconds (recommended)' },
+    { value: '60', label: '60 seconds' },
     { value: '300', label: '300 seconds (5 min)' },
   ];
 
-  const selectedTimeout = state.confirmTimeoutSecs ? String(state.confirmTimeoutSecs) : '';
+  const selectedTimeout = state.confirmTimeoutSecs !== null ? String(state.confirmTimeoutSecs) : '';
 
   return `
     <div class="grid-2">
       <div class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Pkl Configuration Editor</h2>
-            <div class="card-subtitle">
-              ${
-                hasCandidate
-                  ? 'Showing staged candidate Pkl source'
-                  : `Showing running Pkl source (revision #${escapeHtml(state.running?.revision ?? 0)})`
-              }
-            </div>
-          </div>
-          <div class="toolbar-row">
-            <span class="badge badge-wan" data-editor-dirty-badge="true" style="display:${state.editorDirty ? 'inline-flex' : 'none'}">UNSTAGED EDITS</span>
-            <button type="button" class="btn btn-sm" data-action="reset-editor" ${state.studioBusy ? 'disabled' : ''}>
-              Load Running
-            </button>
+            <h2 class="card-title">Pending Changes</h2>
           </div>
         </div>
         <div class="card-body">
-          <div class="field">
-            <label for="pkl-source-editor">router.pkl</label>
-            <textarea
-              id="pkl-source-editor"
-              class="textarea mono pkl-editor"
-              spellcheck="false"
-            >${escapeHtml(state.editorSource)}</textarea>
-          </div>
-
+          ${renderStructuredDiff(diffResp?.diff ?? null)}
           ${state.studioError ? `<div class="notice notice-error" style="margin-top: 12px;">${escapeHtml(state.studioError)}</div>` : ''}
 
           <div class="toolbar-row" style="margin-top: 14px;">
-            <button type="button" class="btn btn-primary" data-action="stage-candidate" ${state.studioBusy ? 'disabled' : ''}>
-              ${state.studioBusy ? 'Working…' : 'Stage Candidate'}
-            </button>
             <button type="button" class="btn btn-danger" data-action="discard-candidate" ${!hasCandidate || state.studioBusy ? 'disabled' : ''}>
               Discard
             </button>
-            <span class="spacer"></span>
-            <span class="card-subtitle">Evaluated &amp; validated via <span class="mono">pklr</span> before commit</span>
           </div>
         </div>
       </div>
@@ -288,14 +270,10 @@ export function renderStudio(state: AppState): string {
               Commit Configuration
             </button>
             <span class="card-subtitle">
-              Arm a commit-confirm timer when modifying WAN routing or firewall policies remotely.
+              Automatic uses a 120-second rollback timer for connectivity changes.
             </span>
           </div>
 
-          <div style="margin-top: 18px;">
-            <h3 class="card-title" style="margin-bottom: 10px;">Structured Config Diff</h3>
-            ${renderStructuredDiff(diffResp?.diff ?? null)}
-          </div>
         </div>
       </div>
     </div>

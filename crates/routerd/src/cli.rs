@@ -23,7 +23,7 @@ use tokio::net::{TcpStream, UnixStream};
 #[command(
     name = "routerd",
     version,
-    about = "Gardenwall eBPF/Pkl/FRR/nftables router control plane"
+    about = "Gardenwall eBPF/FRR/nftables router control plane"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -32,9 +32,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    #[command(hide = true)]
+    PublishDdns,
     /// Start the routerd control-plane daemon and HTTP/WS API
     Serve(Box<ServeArgs>),
-    /// Validate a Pkl configuration file and optionally render FRR/nftables artifacts
+    /// Validate a CBOR configuration file and optionally render FRR/nftables artifacts
     Validate(ValidateArgs),
     /// Control a running routerd instance via its HTTP or Unix-socket API
     Ctl(CtlArgs),
@@ -42,13 +44,12 @@ pub enum Commands {
 
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
-    /// Path to the initial Pkl configuration file
-    #[arg(long, default_value = "config/router.pkl")]
-    pub config: PathBuf,
-
-    /// Allowed root directory for Pkl evaluation (must contain schema.pkl and configs)
-    #[arg(long, default_value = "config")]
-    pub config_dir: PathBuf,
+    /// Optional first-boot CBOR snapshot
+    #[arg(long)]
+    pub config: Option<PathBuf>,
+    /// Factory WAN and LAN device names, in that order
+    #[arg(long,num_args=2, conflicts_with="config",value_names=["WAN","LAN"])]
+    pub ports: Option<Vec<String>>,
 
     /// TCP bind address for the REST/WebSocket API and Web UI
     #[arg(long, default_value = "127.0.0.1:8080")]
@@ -110,19 +111,21 @@ pub struct ServeArgs {
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidateFormat {
-    Json,
+    Check,
+    Cbor,
     Frr,
     Nft,
+    Network,
     Ssh,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct ValidateArgs {
-    /// Path to the .pkl file to validate
+    /// Path to the configuration file to validate
     pub path: PathBuf,
 
     /// Output format
-    #[arg(long, value_enum, default_value_t = ValidateFormat::Json)]
+    #[arg(long, value_enum, default_value_t = ValidateFormat::Check)]
     pub format: ValidateFormat,
 }
 
@@ -142,18 +145,40 @@ pub struct CtlArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum CtlAction {
+    /// Show packet, byte, drop and error counters
+    Telemetry,
+    /// Run a network diagnostic against a hostname (dns) or IP address
+    Diagnose {
+        #[arg(value_parser=["ping","dns","traceroute","route"])]
+        tool: String,
+        target: String,
+    },
     /// Show current daemon status, revision, and pending confirm state
     Status,
-    /// Stage a local Pkl configuration file as the candidate config
+    /// Stage a local configuration file as the candidate config
     Stage {
-        /// Path to the Pkl file to stage
+        /// Path to the file to stage
         file: PathBuf,
     },
-    /// Show structured diff and rendered artifacts for the candidate config
-    Diff,
+    /// Discard the staged candidate
+    Discard,
+    /// Compare a local file to running settings, or inspect the staged diff and artifacts
+    Diff { file: Option<PathBuf> },
+    /// Validate a local configuration and render it without contacting the daemon
+    Validate(ValidateArgs),
+    /// Apply a local configuration in one transaction
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        confirm_timeout: Option<u64>,
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Export the running configuration as CBOR
+    Export,
     /// Commit the staged candidate configuration
     Commit {
-        /// Optional commit-confirm timeout in seconds
+        /// Automatic by default. Positive seconds require confirmation, zero disables rollback
         #[arg(long)]
         confirm_timeout: Option<u64>,
         /// Optional commit message
@@ -261,18 +286,14 @@ pub async fn run_serve_with_updates(
         _ => None,
     };
     let mut first_boot = false;
-    let (initial_cfg, initial_pkl) = if let Some(dir) = existing_dir {
-        let mgr = CommitManager::restore_generations(
-            dir.clone(),
-            backend.clone(),
-            args.config_dir.clone(),
-        )
-        .await
-        .context("opening authenticated generation store")?;
-        let (revision, cfg, source) = mgr.running().await;
+    let initial_cfg = if let Some(dir) = existing_dir {
+        let mgr = CommitManager::restore_generations(dir.clone(), backend.clone())
+            .await
+            .context("opening authenticated generation store")?;
+        let (revision, cfg) = mgr.running().await;
         tracing::info!(revision, "restoring confirmed generation");
         existing = Some(mgr);
-        (cfg, source)
+        cfg
     } else if let Some(cfg) = args
         .checkpoint
         .as_deref()
@@ -280,13 +301,21 @@ pub async fn run_serve_with_updates(
         .transpose()?
         .flatten()
     {
-        let source = cfg.to_pkl();
-        (cfg, source)
+        cfg
     } else {
         first_boot = true;
-        RouterConfig::load_from_pkl_with_source(&args.config, &args.config_dir)
-            .await
-            .with_context(|| format!("failed loading initial config {}", args.config.display()))?
+        let cfg = if let Some(path) = &args.config {
+            RouterConfig::load_cbor(path)?
+        } else if let Some(ports) = &args.ports {
+            anyhow::ensure!(ports[0] != ports[1], "WAN and LAN devices must differ");
+            RouterConfig::factory(&ports[0], &ports[1])
+        } else if args.mock {
+            RouterConfig::sample()
+        } else {
+            RouterConfig::factory("eth0", "eth1")
+        };
+        cfg.validate()?;
+        cfg
     };
 
     let report = backend
@@ -330,14 +359,7 @@ pub async fn run_serve_with_updates(
         mgr.set_git_store(git_store);
         mgr
     } else {
-        let mut mgr = CommitManager::with_git_store(
-            initial_cfg,
-            initial_pkl,
-            backend,
-            args.config_dir.clone(),
-            git_store,
-        )
-        .await;
+        let mut mgr = CommitManager::with_git_store(initial_cfg, backend, git_store).await;
         if let Some(dir) = args.generation_store {
             mgr.initialize_generations(dir).await?;
         } else {
@@ -362,28 +384,47 @@ pub fn run_validate(
     render_frr: fn(&RouterConfig) -> String,
     render_nft: fn(&RouterConfig) -> String,
 ) -> Result<()> {
-    let allowed_dir = args
-        .path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let (cfg, _) = RouterConfig::load_from_pkl_sync(&args.path, allowed_dir)?;
+    let cfg = RouterConfig::load_cbor(&args.path)?;
+    render_config(&cfg, args.format, render_frr, render_nft)
+}
+fn write_snapshot(cfg: &RouterConfig) -> Result<()> {
+    use std::io::{IsTerminal, Write};
+    let mut out = std::io::stdout().lock();
+    anyhow::ensure!(!out.is_terminal(), "redirect CBOR output to a file or pipe");
+    out.write_all(&cfg.to_cbor()?)?;
+    Ok(())
+}
 
-    match args.format {
-        ValidateFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&cfg)?);
+fn render_config(
+    cfg: &RouterConfig,
+    format: ValidateFormat,
+    render_frr: fn(&RouterConfig) -> String,
+    render_nft: fn(&RouterConfig) -> String,
+) -> Result<()> {
+    match format {
+        ValidateFormat::Check => {
+            println!("Configuration valid");
+        }
+        ValidateFormat::Cbor => {
+            write_snapshot(cfg)?;
         }
         ValidateFormat::Frr => {
-            print!("{}", render_frr(&cfg));
+            print!("{}", render_frr(cfg));
+        }
+        ValidateFormat::Network => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&crate::network::apply::preview(cfg))?
+            );
         }
         ValidateFormat::Nft => {
-            print!("{}", render_nft(&cfg));
+            print!("{}", render_nft(cfg));
         }
         ValidateFormat::Ssh => {
             println!("# /etc/ssh/sshd_config.d/10-gardenwall-managed.conf");
-            print!("{}", crate::system::render_sshd_config(&cfg));
+            print!("{}", crate::system::render_sshd_config(cfg));
             println!("\n# /run/systemd/system/sshd.socket.d/90-gardenwall.conf");
-            print!("{}", crate::system::render_sshd_socket_dropin(&cfg));
+            print!("{}", crate::system::render_sshd_socket_dropin(cfg));
         }
     }
     Ok(())
@@ -486,19 +527,45 @@ where
 }
 
 pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
+    execute_with_loader(args, |path| RouterConfig::load_cbor(path)).await
+}
+pub async fn execute_with_loader(
+    args: &CtlArgs,
+    load: fn(&Path) -> Result<RouterConfig>,
+) -> Result<Value> {
     let (method, endpoint, body) = match &args.action {
+        CtlAction::Telemetry => (Method::GET, "/api/v1/telemetry".to_string(), None),
+        CtlAction::Diagnose { tool, target } => (
+            Method::POST,
+            "/api/v1/diagnostics".to_string(),
+            Some(serde_json::to_vec(&json!({"tool":tool,"target":target}))?),
+        ),
         CtlAction::Status => (Method::GET, "/api/v1/status".to_string(), None),
+        CtlAction::Discard => (Method::DELETE, "/api/v1/candidate".into(), None),
         CtlAction::Stage { file } => {
-            let pkl_source = tokio::fs::read_to_string(file)
-                .await
-                .with_context(|| format!("failed reading Pkl file {}", file.display()))?;
+            let config = load(file)?;
             (
                 Method::POST,
                 "/api/v1/candidate".to_string(),
-                Some(serde_json::to_vec(&json!({ "pkl_source": pkl_source }))?),
+                Some(serde_json::to_vec(&json!({ "config": config }))?),
             )
         }
-        CtlAction::Diff => (Method::GET, "/api/v1/diff".to_string(), None),
+        CtlAction::Apply {
+            file,
+            confirm_timeout,
+            message,
+        } => (
+            Method::POST,
+            "/api/v1/commit".into(),
+            Some(serde_json::to_vec(
+                &json!({"config":load(file)?,"confirm_timeout_secs":confirm_timeout,"message":message}),
+            )?),
+        ),
+        CtlAction::Validate(v) => return Ok(serde_json::to_value(load(&v.path)?)?),
+        CtlAction::Export | CtlAction::Diff { file: Some(_) } => {
+            (Method::GET, "/api/v1/running".into(), None)
+        }
+        CtlAction::Diff { file: None } => (Method::GET, "/api/v1/diff".to_string(), None),
         CtlAction::Commit {
             confirm_timeout,
             message,
@@ -621,11 +688,37 @@ pub async fn execute_ctl(args: &CtlArgs) -> Result<Value> {
         }
     }
 
-    Ok(parsed)
+    match &args.action {
+        CtlAction::Export => Ok(parsed["config"].clone()),
+        CtlAction::Diff { file: Some(path) } => {
+            let running = serde_json::from_value(parsed["config"].clone())?;
+            Ok(serde_json::to_value(crate::config::compute_diff(
+                &running,
+                &load(path)?,
+            ))?)
+        }
+        _ => Ok(parsed),
+    }
 }
 
 pub async fn run_ctl(args: CtlArgs) -> Result<()> {
-    let val = execute_ctl(&args).await?;
+    run_with_loader(args, |path| RouterConfig::load_cbor(path)).await
+}
+pub async fn run_with_loader(args: CtlArgs, load: fn(&Path) -> Result<RouterConfig>) -> Result<()> {
+    if let CtlAction::Validate(v) = args.action {
+        return render_config(
+            &load(&v.path)?,
+            v.format,
+            crate::frr::render_frr_config,
+            crate::nftables::render_nftables_script,
+        );
+    }
+    let val = execute_with_loader(&args, load).await?;
+    if matches!(args.action, CtlAction::Export) {
+        let config: RouterConfig = serde_json::from_value(val)?;
+        config.validate()?;
+        return write_snapshot(&config);
+    }
     println!("{}", serde_json::to_string_pretty(&val)?);
     Ok(())
 }
@@ -635,21 +728,12 @@ mod tests {
     use super::*;
     use crate::commit::tests::TestBackend;
 
-    fn config_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("config")
-    }
-
     #[test]
     fn cli_parses_serve_validate_and_ctl() {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "ssh",
         ])
@@ -682,7 +766,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "ssh",
         ])
@@ -697,7 +781,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "frr",
         ])
@@ -712,7 +796,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "ssh",
         ])
@@ -756,7 +840,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "ssh",
         ])
@@ -794,7 +878,7 @@ mod tests {
         let cli = Cli::try_parse_from([
             "routerd",
             "validate",
-            "config/router.pkl",
+            "config/router.cbor",
             "--format",
             "ssh",
         ])
@@ -821,8 +905,8 @@ mod tests {
     #[test]
     fn resolve_auth_token_handles_no_auth_explicit_and_random() {
         let mut args = ServeArgs {
-            config: "config/router.pkl".into(),
-            config_dir: "config".into(),
+            config: None,
+            ports: None,
             bind: "127.0.0.1:8080".parse().unwrap(),
             unix_socket: None,
             mock: true,
@@ -866,11 +950,13 @@ mod tests {
             )
         }
 
-        let pkl = config_dir().join("router.pkl");
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("router.cbor");
+        std::fs::write(&snapshot, RouterConfig::sample().to_cbor().unwrap()).unwrap();
         run_validate(
             ValidateArgs {
-                path: pkl.clone(),
-                format: ValidateFormat::Json,
+                path: snapshot.clone(),
+                format: ValidateFormat::Check,
             },
             fake_frr,
             fake_nft,
@@ -878,7 +964,7 @@ mod tests {
         .unwrap();
         run_validate(
             ValidateArgs {
-                path: pkl.clone(),
+                path: snapshot.clone(),
                 format: ValidateFormat::Frr,
             },
             fake_frr,
@@ -887,7 +973,7 @@ mod tests {
         .unwrap();
         run_validate(
             ValidateArgs {
-                path: pkl.clone(),
+                path: snapshot.clone(),
                 format: ValidateFormat::Nft,
             },
             fake_frr,
@@ -896,7 +982,7 @@ mod tests {
         .unwrap();
         run_validate(
             ValidateArgs {
-                path: pkl,
+                path: snapshot,
                 format: ValidateFormat::Ssh,
             },
             fake_frr,
@@ -907,14 +993,17 @@ mod tests {
 
     #[tokio::test]
     async fn ctl_communicates_over_tcp_and_unix_socket() {
-        let dir = config_dir();
-        let (cfg, src) = RouterConfig::load_from_pkl_sync(dir.join("router.pkl"), &dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("router.cbor"),
+            RouterConfig::sample().to_cbor().unwrap(),
+        )
+        .unwrap();
+        let cfg = crate::types::RouterConfig::sample();
         let backend = Arc::new(TestBackend::new());
         let commit = Arc::new(CommitManager::new(
             cfg,
-            src,
             backend as Arc<dyn DataplaneBackend>,
-            dir.clone(),
         ));
         let app = api::build_router(commit, Some("ctl-tok".into()), None);
 
@@ -939,7 +1028,7 @@ mod tests {
             url: format!("http://{addr}"),
             token: Some("ctl-tok".into()),
             action: CtlAction::Stage {
-                file: dir.join("router.pkl"),
+                file: dir.path().join("router.cbor"),
             },
         })
         .await

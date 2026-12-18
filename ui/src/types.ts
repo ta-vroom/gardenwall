@@ -49,6 +49,7 @@ export interface BgpNeighborCfg {
 }
 
 export interface RoutingCfg {
+  bgpEnabled?: boolean;
   asn: number;
   routerId: string;
   neighbors: BgpNeighborCfg[];
@@ -93,7 +94,27 @@ export interface SystemCfg {
   users: UserCfg[];
 }
 
+export interface StaticRoute {
+  interface: string;
+  destination: string;
+  gateway: string;
+  metric: number;
+}
+
 export interface RouterConfig {
+  network?: {
+    routes: StaticRoute[];
+    vlans: unknown[];
+    pools: unknown[];
+    ipv6: unknown[];
+    dns: string[];
+    dnssec: boolean;
+    records: unknown[];
+    forwarders: string[];
+    ntpServers: string[];
+    ntpLan: string[];
+    forwards: unknown[];
+  } | null;
   interfaces: Record<string, InterfaceCfg>;
   routing: RoutingCfg;
   xdpBlocklist: string[];
@@ -136,12 +157,10 @@ export interface StatusResponse {
 export interface RunningResponse {
   revision: number;
   config: RouterConfig;
-  pkl_source: string;
 }
 
 export interface CandidateResponse {
   config: RouterConfig | null;
-  pkl_source: string | null;
 }
 
 export interface ConfigDiffSection {
@@ -152,7 +171,42 @@ export interface ConfigDiffSection {
   [key: string]: unknown;
 }
 
+export const changeLabels = {
+  lan_addresses: 'LAN addresses',
+  interfaces: 'Interfaces',
+  inactive_bgp: 'Inactive BGP settings',
+  bgp_descriptions: 'BGP neighbor descriptions',
+  routing: 'BGP routing',
+  xdp_blocklist: 'XDP blocklist',
+  firewall_names: 'Firewall rule names',
+  firewall_rules: 'Firewall rules',
+  snat: 'Source NAT',
+  input_policy: 'Default input policy',
+  forward_policy: 'Default forwarding policy',
+  ssh: 'SSH access',
+  users: 'User accounts',
+  managed_network: 'Managed networking',
+  wan_access: 'WAN access',
+  static_routes: 'Static routes',
+  vlans: 'VLANs',
+  ipv6: 'IPv6',
+  dhcp_reservations: 'DHCP reservations',
+  dhcp_pools: 'DHCP pools',
+  dns: 'DNS settings',
+  dns_forwarders: 'DNS forwarders',
+  dns_records: 'DNS records',
+  ntp_servers: 'NTP servers',
+  ntp_listeners: 'NTP listeners',
+  port_forwards_added: 'New port forwards',
+  port_forwards: 'Port forwards',
+} as const;
+
+export type ConfigChange =
+  | { kind: keyof typeof changeLabels }
+  | { kind: 'tcp_input'; port: number };
+
 export interface ConfigDiff {
+  changes?: ConfigChange[];
   has_changes?: boolean;
   summary?: string | string[] | Record<string, unknown>;
   interfaces?: ConfigDiffSection | unknown;
@@ -167,14 +221,11 @@ export interface ConfigDiff {
 }
 
 export interface StageCandidateRequest {
-  pkl_path?: string;
-  pkl_source?: string;
-  config?: RouterConfig;
+  config: RouterConfig;
 }
 
 export interface StageCandidateResponse {
   config: RouterConfig;
-  pkl_source?: string;
   diff: ConfigDiff;
 }
 
@@ -192,8 +243,6 @@ export interface RenderedArtifacts {
 export interface DiffResponse {
   has_candidate: boolean;
   diff: ConfigDiff | null;
-  running_pkl?: string;
-  candidate_pkl?: string | null;
   running_artifacts: RenderedArtifacts;
   candidate_artifacts: RenderedArtifacts | null;
 }
@@ -217,6 +266,7 @@ export interface CommitRequest {
 }
 
 export interface CommitResponse {
+  policy: 'immediate' | 'auto_verify' | 'reconnect_and_verify' | 'manual_confirm';
   revision: number;
   pending_confirm: PendingConfirmInfo | null;
   apply_report: ApplyReport;
@@ -282,7 +332,19 @@ export interface FastpathIfaceStatus {
   enabled: boolean;
 }
 
+export interface TrafficSample {
+  timestamp: number;
+  links: Array<{
+    device: string;
+    rxBytes: number; txBytes: number;
+    rxPackets: number; txPackets: number;
+    rxDrops: number; txDrops: number;
+    rxErrors: number; txErrors: number;
+  }>;
+}
+
 export interface DataplaneTelemetry {
+  traffic?: TrafficSample | null;
   mode: DataplaneMode | string;
   xdp_stats: XdpStatsSnapshot;
   blocklist_entries: BlocklistEntryStat[];
@@ -316,6 +378,7 @@ export type WsEventType =
   | 'update_started'
   | 'update_progress'
   | 'update_completed'
+  | 'update_canceled'
   | 'update_failed'
   | 'extensions_refreshed'
   | 'ui_updated';
@@ -365,7 +428,7 @@ export interface UpdateJobStatus {
   job_id: string;
   component: string;
   target_version: string | null;
-  state: 'running' | 'completed' | 'failed';
+  state: 'running' | 'completed' | 'failed' | 'canceled';
   progress_pct: number;
   message: string;
   started_at_unix_ms: number;
@@ -462,12 +525,12 @@ export interface AppState {
   diff: DiffResponse | null;
   history: HistoryResponse | null;
   telemetry: DataplaneTelemetry | null;
+  previousTraffic?: TrafficSample | null;
+  probe?: { tool: string; target: string; output: string; pending: boolean };
   lastSimResult: PacketSimResult | null;
   lastSimRequest: PacketSimRequest | null;
   simLoading: boolean;
   simError: string | null;
-  editorSource: string;
-  editorDirty: boolean;
   studioError: string | null;
   studioBusy: boolean;
   commitMessage: string;

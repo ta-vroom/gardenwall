@@ -1,0 +1,7 @@
+[Unit]
+Description=Publish the Gardenwall WAN IPv4 address
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/routerd publish-ddns
+TimeoutStartSec=20

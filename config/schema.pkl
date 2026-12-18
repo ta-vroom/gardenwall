@@ -59,8 +59,9 @@ class BgpNeighbor {
 }
 
 class RoutingConfig {
-  asn: UInt32
-  routerId: IpV4
+  bgpEnabled: Boolean = false
+  asn: UInt32 = 0
+  routerId: IpV4 = "0.0.0.0"
   hidden prefixListNames = prefixLists.toList().map((p) -> p.name).toSet()
   hidden routeMapNames = routeMaps.toList().map((m) -> m.name).toSet()
   neighbors: Listing<BgpNeighbor>(
@@ -116,7 +117,7 @@ class SystemConfig {
 }
 
 interfaces: Mapping<IfaceIdent, Interface>(!isEmpty)
-routing: RoutingConfig
+routing: RoutingConfig = new {}
 xdpBlocklist: Listing<CidrV4> = new {}
 firewallRules: Listing<FirewallRule>(
   toList().every((r) -> r.dstPort == null || r.protocol == "tcp" || r.protocol == "udp")
@@ -127,3 +128,101 @@ snatRules: Listing<NatRule>(
 defaultInputPolicy: "accept" | "drop" = "accept"
 defaultForwardPolicy: "accept" | "drop" = "accept"
 system: SystemConfig = new {}
+
+class StaticRoute {
+  interface: IfaceIdent
+  destination: String
+  gateway: String
+  metric: UInt32 = 100
+}
+class Vlan {
+  interface: IfaceIdent
+  parent: IfaceIdent
+  id: UInt16
+}
+class IPv6Link {
+  interface: IfaceIdent
+  address: String?
+  acceptRa: Boolean = false
+  advertise: Boolean = false
+  upstream: IfaceIdent?
+  subnetId: UInt32 = 0
+}
+class Reservation {
+  mac: String
+  address: IpV4
+  hostname: String
+}
+class Pool {
+  interface: IfaceIdent
+  start: String
+  end: String
+  lease: UInt32 = 43200
+  reservations: Listing<Reservation> = new {}
+}
+class DnsRecord {
+  hostname: String
+  address: String
+}
+class PortForward {
+  wan: IfaceIdent
+  lan: IfaceIdent
+  protocol: "tcp" | "udp"
+  port: Port
+  target: IpV4
+  targetPort: Port
+}
+class Network {
+  access: Access?
+  routes: Listing<StaticRoute> = new {}
+  vlans: Listing<Vlan> = new {}
+  ipv6: Listing<IPv6Link> = new {}
+  pools: Listing<Pool> = new {}
+  dns: Listing<IfaceIdent> = new {}
+  dnssec: Boolean = true
+  forwarders: Listing<String> = new {}
+  records: Listing<DnsRecord> = new {}
+  ntpServers: Listing<String> = new {}
+  ntpLan: Listing<IfaceIdent> = new {}
+  forwards: Listing<PortForward> = new {}
+}
+network: Network?
+
+class TunnelPeer {
+  publicKey: String
+  allowedIps: Listing<String>
+  endpoint: String?
+  keepalive: UInt16 = 0
+}
+class Tunnel {
+  interface: IfaceIdent
+  wan: IfaceIdent
+  privateKey: Name
+  port: Port = 51820
+  peers: Listing<TunnelPeer>
+  lanAccess: Listing<IfaceIdent> = new {}
+}
+class Broadband {
+  interface: IfaceIdent
+  username: String
+  password: Name
+}
+class DynamicDns {
+  interface: IfaceIdent
+  hostname: String
+  zone: String
+  server: String
+  key: Name
+  ttl: UInt32 = 300
+}
+class Shaper {
+  interface: IfaceIdent
+  uploadKbps: UInt32
+  downloadKbps: UInt32
+}
+class Access {
+  wireguard: Tunnel?
+  pppoe: Broadband?
+  ddns: DynamicDns?
+  sqm: Shaper?
+}

@@ -1,0 +1,7 @@
+[Unit]
+Description=Watch WAN address changes for dynamic DNS
+
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=60s
+AccuracySec=5s

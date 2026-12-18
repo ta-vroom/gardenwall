@@ -1,3 +1,4 @@
+use crate::systemd::{self, Action, Unit};
 use crate::types::RouterConfig;
 use anyhow::{bail, Context, Result};
 use std::{
@@ -451,10 +452,7 @@ pub async fn sync_sshd(cfg: &RouterConfig, paths: &SystemPaths) -> Result<()> {
             .as_deref()
             .ok()
             == Some(socket_dropin.as_bytes())
-        && run_cmd("systemctl", &["is-active", "--quiet", "sshd.socket"])
-            .await?
-            .status
-            .success()
+        && Unit::SshSocket.active().await?
     {
         return Ok(());
     }
@@ -501,41 +499,15 @@ pub async fn sync_sshd(cfg: &RouterConfig, paths: &SystemPaths) -> Result<()> {
 
     if cfg.system.ssh.enabled {
         best_effort_semanage_ssh_port(cfg.system.ssh.port).await;
-
-        let reload_out = run_cmd("systemctl", &["daemon-reload"]).await?;
-        if !reload_out.status.success() {
-            bail!(
-                "systemctl daemon-reload failed ({}): {}",
-                reload_out.status,
-                String::from_utf8_lossy(&reload_out.stderr).trim()
-            );
-        }
-        let restart_out = run_cmd("systemctl", &["restart", "sshd.socket"]).await?;
-        if !restart_out.status.success() {
-            bail!(
-                "systemctl restart sshd.socket failed ({}): {}",
-                restart_out.status,
-                String::from_utf8_lossy(&restart_out.stderr).trim()
-            );
-        }
+    }
+    systemd::reload_manager().await?;
+    if cfg.system.ssh.enabled {
+        Unit::SshSocket.apply(Action::Restart).await?;
     } else {
-        let reload_out = run_cmd("systemctl", &["daemon-reload"]).await?;
-        if !reload_out.status.success() {
-            bail!(
-                "systemctl daemon-reload failed ({}): {}",
-                reload_out.status,
-                String::from_utf8_lossy(&reload_out.stderr).trim()
-            );
+        Unit::SshSocket.apply(Action::Stop).await?;
+        if Unit::Ssh.active().await? {
+            Unit::Ssh.apply(Action::Stop).await?;
         }
-        let stop_sock = run_cmd("systemctl", &["stop", "sshd.socket"]).await?;
-        if !stop_sock.status.success() {
-            bail!(
-                "systemctl stop sshd.socket failed ({}): {}",
-                stop_sock.status,
-                String::from_utf8_lossy(&stop_sock.stderr).trim()
-            );
-        }
-        let _ = run_cmd("systemctl", &["stop", "sshd.service"]).await;
     }
 
     Ok(())
@@ -569,8 +541,10 @@ mod tests {
             },
         );
         RouterConfig {
+            network: None,
             interfaces,
             routing: RoutingCfg {
+                bgp_enabled: true,
                 asn: 65001,
                 router_id: "10.10.0.1".to_string(),
                 neighbors: vec![],

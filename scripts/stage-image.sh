@@ -24,7 +24,7 @@ if ! rustup target list --installed | grep -qx "$TARGET"; then
 fi
 
 echo "==> Building routerd ($TARGET, release)"
-cargo build --offline --release -p routerd --target "$TARGET"
+cargo build --offline --release -p routerd -p routerctl --target "$TARGET"
 ROUTERD_BIN="$ROOT_DIR/target/$TARGET/release/routerd"
 if [ ! -x "$ROUTERD_BIN" ]; then
     echo "ERROR: Expected built binary at $ROUTERD_BIN" >&2
@@ -59,9 +59,9 @@ echo "==> Populating $STAGE_DIR"
 rm -rf "$STAGE_DIR"
 install -d -m 0755 \
     "$STAGE_DIR/usr/bin" \
-    "$STAGE_DIR/usr/share/gardenwall/ui" \
-    "$STAGE_DIR/usr/share/gardenwall/config"
+    "$STAGE_DIR/usr/share/gardenwall/ui"
 
+install -m 0755 "$ROOT_DIR/target/$TARGET/release/routerctl" "$STAGE_DIR/usr/bin/routerctl"
 install -m 0755 "$ROUTERD_BIN" "$STAGE_DIR/usr/bin/routerd"
 cp -a "$ROOT_DIR/ui/dist/." "$STAGE_DIR/usr/share/gardenwall/ui/"
 UI_VERSION="${GARDENWALL_IMAGE_VERSION:-dev}"
@@ -69,8 +69,6 @@ UI_VERSION_ESCAPED="${UI_VERSION//\\/\\\\}"
 UI_VERSION_ESCAPED="${UI_VERSION_ESCAPED//\"/\\\"}"
 printf '{"version":"%s"}\n' "$UI_VERSION_ESCAPED" > "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
 chmod 0644 "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
-install -m 0644 "$ROOT_DIR"/config/*.pkl "$STAGE_DIR/usr/share/gardenwall/config/"
-install -m 0644 "$ROOT_DIR"/image/factory/*.pkl "$STAGE_DIR/usr/share/gardenwall/config/"
 
 if [ -n "$EBPF_OBJ" ] && [ -f "$EBPF_OBJ" ]; then
     install -d -m 0755 "$STAGE_DIR/usr/lib/gardenwall"

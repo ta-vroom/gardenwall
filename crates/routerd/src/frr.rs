@@ -1,6 +1,7 @@
+use crate::systemd::{self, State, Unit};
 use crate::types::{BgpPolicyAction, RouterConfig};
-use anyhow::{bail, Context, Result};
-use std::{fmt::Write as _, path::Path, process::Stdio};
+use anyhow::{Context, Result};
+use std::{fmt::Write as _, path::Path};
 use tokio::process::Command;
 
 fn reload_binary() -> &'static str {
@@ -28,6 +29,9 @@ pub fn render_frr_config(cfg: &RouterConfig) -> String {
     let _ = writeln!(out, "service integrated-vtysh-config");
     let _ = writeln!(out, "!");
 
+    if !r.bgp_enabled {
+        return out;
+    }
     for pl in &r.prefix_lists {
         for entry in &pl.entries {
             let _ = write!(
@@ -107,59 +111,217 @@ pub fn render_frr_config(cfg: &RouterConfig) -> String {
     out
 }
 
-/// Write a staged FRR config, reload live FRR daemons, and atomically promote `frr.conf`.
-pub async fn sync_frr(cfg: &RouterConfig, frr_dir: &Path) -> Result<()> {
-    let rendered = render_frr_config(cfg);
+const DAEMONS: &str = include_str!("../../../image/mkosi.extra/etc/frr/daemons");
 
-    tokio::fs::create_dir_all(frr_dir)
-        .await
-        .with_context(|| format!("failed to create FRR directory {}", frr_dir.display()))?;
+fn daemons(enabled: bool) -> String {
+    if enabled {
+        DAEMONS.replacen("bgpd=no\n", "bgpd=yes\n", 1)
+    } else {
+        DAEMONS.into()
+    }
+}
 
-    let staged_path = frr_dir.join("frr.conf.new");
-    let target_path = frr_dir.join("frr.conf");
+struct Live {
+    bgpd: bool,
+    config: String,
+}
 
-    tokio::fs::write(&staged_path, rendered.as_bytes())
-        .await
-        .with_context(|| {
-            format!(
-                "failed to write staged FRR config {}",
-                staged_path.display()
-            )
-        })?;
-
-    let reload = reload_binary();
-    let output = Command::new(reload)
-        .arg("--reload")
-        .arg(&staged_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("failed to spawn {reload}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        bail!(
-            "{reload} --reload {} failed (status={}): stderr={} stdout={}",
-            staged_path.display(),
-            output.status,
-            stderr.trim(),
-            stdout.trim()
-        );
+impl Live {
+    fn fingerprint(&self, desired: &str) -> String {
+        // FRR normalizes its input, including implicit defaults and command order.
+        // Bind the verified CLI output to the exact input, not a revision number.
+        let mut hash = blake3::Hasher::new();
+        hash.update(desired.as_bytes());
+        hash.update(&[0, self.bgpd as u8]);
+        for line in self
+            .config
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty() && !l.trim_start().starts_with('!'))
+        {
+            hash.update(line.as_bytes());
+            hash.update(b"\n");
+        }
+        hash.finalize().to_hex().to_string()
     }
 
-    tokio::fs::rename(&staged_path, &target_path)
-        .await
-        .with_context(|| {
-            format!(
-                "failed to promote {} -> {}",
-                staged_path.display(),
-                target_path.display()
-            )
-        })?;
+    fn matches(&self, cfg: &RouterConfig) -> bool {
+        let r = &cfg.routing;
+        if self.bgpd != r.bgp_enabled {
+            return false;
+        }
+        let commands: std::collections::BTreeSet<_> = self.config.lines().map(str::trim).collect();
+        if !r.bgp_enabled {
+            return !commands.iter().any(|l| l.starts_with("router bgp "));
+        }
+        commands.contains(format!("router bgp {}", r.asn).as_str())
+            && commands.contains(format!("bgp router-id {}", r.router_id).as_str())
+            && r.neighbors.iter().all(|n| {
+                commands
+                    .contains(format!("neighbor {} remote-as {}", n.peer_ip, n.remote_asn).as_str())
+            })
+    }
+}
 
-    Ok(())
+async fn live() -> Result<Live> {
+    let daemons = crate::health::run(Command::new("vtysh").args(["-c", "show daemons"])).await?;
+    let mut names = std::str::from_utf8(&daemons)?.split_whitespace();
+    let bgpd = names.clone().any(|d| d == "bgpd");
+    anyhow::ensure!(names.any(|d| d == "zebra"), "FRR zebra is unavailable");
+    let config =
+        crate::health::run(Command::new("vtysh").args(["-c", "show running-config"])).await?;
+    Ok(Live {
+        bgpd,
+        config: String::from_utf8(config)?,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    Start,
+    RestartDaemons,
+    ReloadConfig,
+    Unchanged,
+}
+
+fn plan(
+    cfg: &RouterConfig,
+    current: Option<&Live>,
+    stamp: Option<&str>,
+    daemon_changed: bool,
+) -> Action {
+    let Some(current) = current else {
+        return Action::Start;
+    };
+    if daemon_changed || current.bgpd != cfg.routing.bgp_enabled {
+        return Action::RestartDaemons;
+    }
+    let same = match stamp {
+        Some(saved) => current.fingerprint(&render_frr_config(cfg)) == saved,
+        // A fresh appliance with no BGP configuration needs no reload.
+        None => {
+            !cfg.routing.bgp_enabled
+                && !current.config.lines().any(|line| {
+                    line.starts_with("route-map ") || line.starts_with("ip prefix-list ")
+                })
+        }
+    };
+    if same && current.matches(cfg) {
+        Action::Unchanged
+    } else {
+        Action::ReloadConfig
+    }
+}
+
+pub(crate) async fn inspect(
+    cfg: &RouterConfig,
+    dir: &Path,
+    baseline: &str,
+    errors: &mut crate::health::Checks,
+) {
+    if tokio::fs::read_to_string(dir.join("daemons"))
+        .await
+        .ok()
+        .as_deref()
+        != Some(&daemons(cfg.routing.bgp_enabled))
+    {
+        errors.insert(
+            "FRR daemons".into(),
+            "Daemon settings changed or unreadable".into(),
+        );
+    }
+    match live().await {
+        Err(_) => {
+            errors.insert("FRR runtime".into(), "Cannot read FRR running state".into());
+        }
+        Ok(status) if status.bgpd != cfg.routing.bgp_enabled => {
+            errors.insert(
+                "bgpd".into(),
+                "Running daemon disagrees with BGP setting".into(),
+            );
+        }
+        Ok(status)
+            if !status.matches(cfg) || status.fingerprint(&render_frr_config(cfg)) != baseline =>
+        {
+            errors.insert(
+                "FRR runtime".into(),
+                "Running configuration differs from verified state".into(),
+            );
+        }
+        _ => (),
+    }
+}
+
+/// Return the verified live fingerprint and a description for the apply report.
+pub(crate) async fn sync_frr(cfg: &RouterConfig, dir: &Path) -> Result<(String, &'static str)> {
+    use crate::network::apply::install;
+    use tokio::fs;
+    let desired = render_frr_config(cfg);
+    let target = dir.join("frr.conf");
+    let daemon_file = dir.join("daemons");
+    let flags = daemons(cfg.routing.bgp_enabled);
+    let marker = dir.join(".gardenwall-applied");
+    let saved = fs::read_to_string(&marker).await.ok();
+    let current = match Unit::Frr.state().await? {
+        State::Inactive | State::Failed => None,
+        State::Active => Some(live().await?),
+        State::Transitioning => anyhow::bail!("FRR service is transitioning"),
+    };
+    let changed = fs::read_to_string(&daemon_file).await.ok().as_deref() != Some(&flags);
+    let action = plan(cfg, current.as_ref(), saved.as_deref(), changed);
+    fs::create_dir_all(dir).await?;
+
+    let step = match action {
+        Action::Start | Action::RestartDaemons => {
+            // FRR 10.6 replaces watchfrr during ExecReload. Its STOPPING
+            // notification cancels the reload on systemd 262. Restart only
+            // for daemon transitions, letting startup apply frr.conf once.
+            install(&target, &desired).await?;
+            install(&daemon_file, &flags).await?;
+            Unit::Frr
+                .apply(if action == Action::Start {
+                    systemd::Action::Start
+                } else {
+                    systemd::Action::Restart
+                })
+                .await?;
+            "daemon set applied"
+        }
+        Action::ReloadConfig => {
+            let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+            std::io::Write::write_all(&mut staged, desired.as_bytes())?;
+            crate::health::run(
+                Command::new(reload_binary())
+                    .arg("--reload")
+                    .arg(staged.path()),
+            )
+            .await?;
+            "reloaded"
+        }
+        Action::Unchanged => {
+            let repaired = install(&target, &desired).await?;
+            if repaired {
+                "file restored"
+            } else {
+                "unchanged"
+            }
+        }
+    };
+    let after = if action == Action::Unchanged {
+        current.context("missing FRR state")?
+    } else {
+        live().await?
+    };
+    anyhow::ensure!(
+        after.matches(cfg),
+        "FRR did not apply the requested BGP state"
+    );
+    if action == Action::ReloadConfig {
+        install(&target, &desired).await?;
+    }
+    let baseline = after.fingerprint(&desired);
+    install(&marker, &baseline).await?;
+    Ok((baseline, step))
 }
 
 #[cfg(test)]
@@ -184,8 +346,10 @@ mod tests {
             },
         );
         RouterConfig {
+            network: None,
             interfaces,
             routing: RoutingCfg {
+                bgp_enabled: true,
                 asn: 65001,
                 router_id: "10.10.0.1".to_string(),
                 neighbors: vec![
@@ -275,5 +439,55 @@ mod tests {
         assert!(conf.contains("  neighbor 10.10.0.2 activate\n"));
         assert!(conf.contains("FRR eBGP requires explicit in/out policy"));
         assert!(conf.contains("exit-address-family\nexit\n"));
+    }
+
+    #[test]
+    fn dormant_peers_cannot_activate_bgp() {
+        let mut cfg = sample_config();
+        let mut json = serde_json::to_value(&cfg.routing).unwrap();
+        json.as_object_mut().unwrap().remove("bgpEnabled");
+        cfg.routing = serde_json::from_value(json).unwrap();
+        assert!(!cfg.routing.bgp_enabled);
+        assert!(!cfg.routing.neighbors.is_empty());
+        let desired = render_frr_config(&cfg);
+        assert_eq!(
+            desired,
+            "frr defaults traditional\nservice integrated-vtysh-config\n!\n"
+        );
+        assert!(daemons(false).starts_with("bgpd=no\n"));
+        let idle = Live {
+            bgpd: false,
+            config: desired.clone(),
+        };
+        assert_eq!(plan(&cfg, Some(&idle), None, false), Action::Unchanged);
+        cfg.routing.neighbors.clear();
+        assert_eq!(
+            plan(&cfg, Some(&idle), Some(&idle.fingerprint(&desired)), false),
+            Action::Unchanged
+        );
+        cfg.routing.bgp_enabled = true;
+        assert_eq!(plan(&cfg, Some(&idle), None, false), Action::RestartDaemons);
+    }
+
+    #[test]
+    fn reload_only_when_active_routing_or_runtime_changes() {
+        let mut cfg = sample_config();
+        let desired = render_frr_config(&cfg);
+        let mut live = Live {
+            bgpd: true,
+            config: desired.clone(),
+        };
+        let stamp = live.fingerprint(&desired);
+        let action = |cfg: &RouterConfig, state: &Live| plan(cfg, Some(state), Some(&stamp), false);
+        cfg.interfaces.clear();
+        live.config.push_str("! comment\n");
+        assert_eq!(action(&cfg, &live), Action::Unchanged);
+        live.config.push_str("route-map EXTRA permit 10\n");
+        assert_eq!(action(&cfg, &live), Action::ReloadConfig);
+        live.config = desired;
+        cfg.routing.neighbors.pop();
+        assert_eq!(action(&cfg, &live), Action::ReloadConfig);
+        cfg.routing.bgp_enabled = false;
+        assert_eq!(action(&cfg, &live), Action::RestartDaemons);
     }
 }

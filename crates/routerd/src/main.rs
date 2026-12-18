@@ -21,6 +21,7 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.command {
+        Commands::PublishDdns => routerd::network::access::publish_ddns().await,
         Commands::Serve(args) => {
             let (backend, update_backend): (Arc<dyn DataplaneBackend>, Arc<dyn UpdateBackend>) =
                 if args.mock {

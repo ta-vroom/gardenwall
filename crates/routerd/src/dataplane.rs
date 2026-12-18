@@ -20,7 +20,8 @@ use tokio::sync::Mutex;
 fn collect_config_warnings(cfg: &RouterConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     for n in &cfg.routing.neighbors {
-        if n.remote_asn != cfg.routing.asn
+        if cfg.routing.bgp_enabled
+            && n.remote_asn != cfg.routing.asn
             && (n.import_policy.is_none() || n.export_policy.is_none())
         {
             warnings.push(format!(
@@ -53,7 +54,11 @@ fn build_apply_report(
         fastpath_ifaces: cfg.interfaces.values().filter(|i| i.fast_path).count(),
         firewall_rules: cfg.firewall_rules.len(),
         snat_rules: cfg.snat_rules.len(),
-        bgp_neighbors: cfg.routing.neighbors.len(),
+        bgp_neighbors: if cfg.routing.bgp_enabled {
+            cfg.routing.neighbors.len()
+        } else {
+            0
+        },
         users_synced: cfg.system.users.len(),
         ssh_port: cfg.system.ssh.port,
         warnings,
@@ -74,6 +79,7 @@ struct Applied {
     config: RouterConfig,
     indices: BTreeMap<String, u32>,
     rules: Vec<u8>,
+    frr_baseline: String,
 }
 
 impl RealDataplane {
@@ -121,6 +127,7 @@ impl DataplaneBackend for RealDataplane {
             crate::health::inspect(
                 &last.config,
                 &last.rules,
+                &last.frr_baseline,
                 &self.frr_dir,
                 &self.system_paths,
                 xdp,
@@ -136,24 +143,40 @@ impl DataplaneBackend for RealDataplane {
     fn apply<'a>(&'a self, cfg: &'a RouterConfig) -> BoxFuture<'a, Result<ApplyReport>> {
         Box::pin(async move {
             self.stages.lock().unwrap().clear();
-            self.stage("preflight", crate::health::preflight(cfg))
+            let validate_frr = cfg.routing.bgp_enabled
+                && self
+                    .last_state
+                    .lock()
+                    .await
+                    .as_ref()
+                    .is_none_or(|old| old.config.routing != cfg.routing);
+            self.stage("preflight", crate::health::preflight(cfg, validate_frr))
                 .await
                 .context(crate::health::PreflightError)?;
+            self.stage("networkd", crate::network::apply::links(cfg))
+                .await?;
             let indices = self
                 .stage("interfaces", netlink::reconcile_interfaces(cfg))
                 .await?;
             self.stage("XDP", async {
-                self.ebpf.attach_interfaces(cfg)?;
+                self.ebpf.attach_interfaces(&indices)?;
                 self.ebpf.sync_maps(cfg, &indices)
             })
             .await?;
             let rules = self
                 .stage("nftables", async {
                     nftables::sync_nftables(cfg).await?;
-                    crate::health::rules().await
+                    crate::health::rules(cfg).await
                 })
                 .await?;
-            self.stage("FRR", frr::sync_frr(cfg, &self.frr_dir)).await?;
+            self.stage("network services", crate::network::apply::sync(cfg))
+                .await?;
+            let (frr_baseline, action) =
+                self.stage("FRR", frr::sync_frr(cfg, &self.frr_dir)).await?;
+            self.stages
+                .lock()
+                .unwrap()
+                .insert("FRR".into(), action.into());
             self.stage(
                 "users and SSH",
                 system::sync_system(cfg, &self.system_paths),
@@ -163,6 +186,7 @@ impl DataplaneBackend for RealDataplane {
                 config: cfg.clone(),
                 indices,
                 rules,
+                frr_baseline,
             });
 
             let mut warnings = collect_config_warnings(cfg);
@@ -377,6 +401,7 @@ impl DataplaneBackend for MockDataplane {
             };
 
             Ok(DataplaneTelemetry {
+                traffic: None,
                 mode: DataplaneMode::Mock,
                 xdp_stats: st.xdp_stats.clone(),
                 blocklist_entries,
@@ -534,8 +559,10 @@ mod tests {
             },
         );
         RouterConfig {
+            network: None,
             interfaces,
             routing: RoutingCfg {
+                bgp_enabled: true,
                 asn: 65001,
                 router_id: "10.10.0.1".to_string(),
                 neighbors: vec![],

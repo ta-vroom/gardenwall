@@ -4,15 +4,14 @@ use anyhow::{Context, Result};
 use std::{fs::File, io::ErrorKind, path::Path};
 
 pub fn load(path: &Path) -> Result<Option<RouterConfig>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let config: RouterConfig =
-        serde_json::from_reader(file).context("invalid confirmed configuration")?;
-    config.validate()?;
-    Ok(Some(config))
+    Ok(Some(
+        RouterConfig::from_cbor(&bytes).context("invalid confirmed configuration")?,
+    ))
 }
 
 pub async fn save(path: Option<&Path>, config: &RouterConfig) -> Result<()> {
@@ -25,7 +24,7 @@ pub async fn save(path: Option<&Path>, config: &RouterConfig) -> Result<()> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, &config)?;
+        ciborium::into_writer(&config, &mut tmp)?;
         tmp.as_file().sync_all()?;
         tmp.persist(&path)?;
         // Rename has committed. Reverting the live configuration now would diverge from disk.
@@ -50,12 +49,12 @@ mod tests {
             "interfaces": {"lan": {"device":"eth1","zone":"lan","addresses":["10.0.0.1/24"]}},
             "routing": {"asn":65001,"routerId":"10.0.0.1","neighbors":[]}
         });
-        std::fs::write(&path, older.to_string()).unwrap();
+        ciborium::into_writer(&older, File::create(&path).unwrap()).unwrap();
         let cfg = load(&path).unwrap().unwrap();
         assert!(!cfg.interfaces["lan"].fast_path);
         assert_eq!(cfg.system.ssh.port, 2222);
         older["unknownPolicy"] = serde_json::json!("deny");
-        std::fs::write(&path, older.to_string()).unwrap();
+        ciborium::into_writer(&older, File::create(&path).unwrap()).unwrap();
         assert!(load(&path).is_err());
     }
 }

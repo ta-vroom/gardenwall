@@ -690,14 +690,6 @@ tbody tr:hover {
   outline-offset: 1px;
 }
 
-.textarea.pkl-editor {
-  min-height: 330px;
-  resize: vertical;
-  line-height: 1.5;
-  font-size: 12.5px;
-  tab-size: 2;
-}
-
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));

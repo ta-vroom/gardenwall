@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -e
+if [[ "$1" == gwppp0 && -n "$DNS1" ]]; then
+    addresses=("$DNS1")
+    if [[ -n "$DNS2" ]]; then addresses+=("$DNS2"); fi
+    resolvectl dns gwppp0 "${addresses[@]}"
+    resolvectl default-route gwppp0 yes
+fi

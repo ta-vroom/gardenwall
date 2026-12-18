@@ -26,7 +26,6 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-pklr = { version = "7.0.0", default-features = false, features = ["native-io"] }
 routerd-common = { path = "../routerd-common", features = ["user"] }
 rtnetlink = "0.24"
 serde = { version = "1", features = ["derive"] }
@@ -37,6 +36,7 @@ tower = "0.5"
 tower-http = { version = "0.7.1", features = ["fs", "cors", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [build-dependencies]
 aya-build = { version = "0.2.1", optional = true }

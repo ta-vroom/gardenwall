@@ -48,10 +48,10 @@ const NAV_ITEMS: NavItemDef[] = [
   },
   {
     id: 'routing',
-    label: (s) => (s.advancedMode ? 'Routing (BGP / FRR)' : 'Routing (BGP)'),
+    label: (s) => (s.advancedMode ? 'Routing (BGP / FRR)' : 'Static routes'),
     count: (s) => {
       const cfg = getWorkingConfig(s);
-      return cfg ? cfg.routing.neighbors.length : null;
+      return cfg ? (cfg.network?.routes.length ?? 0) + (s.advancedMode ? cfg.routing.neighbors.length : 0) : null;
     },
   },
   {
@@ -170,7 +170,7 @@ export function renderAppHtml(state: AppState): string {
           <div class="brand-mark">GW</div>
           <div>
             <div class="brand-title">gardenwall</div>
-            <div class="brand-sub">eBPF · Pkl · FRR · nft</div>
+            <div class="brand-sub">eBPF · FRR · nft</div>
           </div>
         </div>
 
@@ -433,6 +433,17 @@ export function mountApp(root: HTMLElement): () => void {
       return;
     }
 
+    const removeRoute = target.closest<HTMLElement>('[data-remove-route]');
+    if (removeRoute) {
+      const idx = Number(removeRoute.dataset.removeRoute);
+      const cfg = cloneWorkingConfig(store.getState());
+      if (cfg?.network?.routes[idx]) {
+        cfg.network.routes.splice(idx, 1);
+        void store.stageConfig(cfg, 'Removed static route');
+      }
+      return;
+    }
+
     const rmNeighborEl = target.closest<HTMLElement>('[data-remove-neighbor]');
     if (rmNeighborEl) {
       const idx = Number(rmNeighborEl.dataset.removeNeighbor);
@@ -572,12 +583,6 @@ export function mountApp(root: HTMLElement): () => void {
         store.clearAuthToken();
         store.closeAuthModal();
         break;
-      case 'reset-editor':
-        store.resetEditorToRunning();
-        break;
-      case 'stage-candidate':
-        void store.stageCandidate();
-        break;
       case 'discard-candidate':
         void store.discardCandidate();
         break;
@@ -585,13 +590,16 @@ export function mountApp(root: HTMLElement): () => void {
         void store.commitCandidate();
         break;
       case 'easy-apply':
-        void store.commitCandidate(60);
+        void store.commitCandidate(null);
         break;
       case 'confirm-commit':
         void store.confirmCommit();
         break;
       case 'rollback-now':
         void store.rollback();
+        break;
+      case 'cancel-update':
+        if (actionEl.dataset.jobId) void store.cancelUpdate(actionEl.dataset.jobId);
         break;
       case 'check-updates':
         void store.checkForUpdates();
@@ -612,16 +620,7 @@ export function mountApp(root: HTMLElement): () => void {
 
   root.addEventListener('input', (ev) => {
     const target = ev.target;
-    if (target instanceof HTMLTextAreaElement && target.id === 'pkl-source-editor') {
-      const wasDirty = store.getState().editorDirty;
-      store.setEditorSource(target.value, false);
-      if (wasDirty !== store.getState().editorDirty) {
-        const badge = root.querySelector('[data-editor-dirty-badge]');
-        if (badge instanceof HTMLElement) {
-          badge.style.display = store.getState().editorDirty ? 'inline-flex' : 'none';
-        }
-      }
-    } else if (
+    if (
       target instanceof HTMLInputElement &&
       (target.id === 'commit-message-input' || target.id === 'drawer-commit-message-input')
     ) {
@@ -677,6 +676,13 @@ export function mountApp(root: HTMLElement): () => void {
       return;
     }
 
+    if (form.id === 'diagnostics') {
+      ev.preventDefault();
+      const data = new FormData(form);
+      void store.diagnose(String(data.get('tool')), String(data.get('target')).trim());
+      return;
+    }
+
     if (form.id === 'add-interface-form') {
       ev.preventDefault();
       const cfg = cloneWorkingConfig(store.getState());
@@ -717,6 +723,21 @@ export function mountApp(root: HTMLElement): () => void {
       return;
     }
 
+    if (form.id === 'add-static-route') {
+      ev.preventDefault();
+      const cfg = cloneWorkingConfig(store.getState());
+      if (!cfg?.network) return;
+      const fd = new FormData(form);
+      cfg.network.routes.push({
+        interface: String(fd.get('interface')),
+        destination: String(fd.get('destination')).trim(),
+        gateway: String(fd.get('gateway')).trim(),
+        metric: Number(fd.get('metric')),
+      });
+      void store.stageConfig(cfg, 'Staged static route');
+      return;
+    }
+
     if (form.id === 'update-bgp-base-form') {
       ev.preventDefault();
       const cfg = cloneWorkingConfig(store.getState());
@@ -724,10 +745,11 @@ export function mountApp(root: HTMLElement): () => void {
       const fd = new FormData(form);
       const asn = Number(fd.get('asn'));
       const routerId = String(fd.get('routerId') ?? '').trim();
-      if (Number.isFinite(asn) && asn > 0 && routerId) {
+      cfg.routing.bgpEnabled = fd.has('bgpEnabled');
+      if (Number.isFinite(asn)) {
         cfg.routing.asn = asn;
-        cfg.routing.routerId = routerId;
-        void store.stageConfig(cfg, `Staged BGP AS ${asn}`);
+        cfg.routing.routerId = routerId || '0.0.0.0';
+        void store.stageConfig(cfg, cfg.routing.bgpEnabled ? `Staged BGP AS ${asn}` : 'Staged BGP disabled');
       }
       return;
     }

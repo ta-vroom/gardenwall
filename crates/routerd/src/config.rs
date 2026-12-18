@@ -1,20 +1,16 @@
+mod changes;
+mod defaults;
 use crate::types::{
-    parse_cidr, Action, BgpNeighborCfg, BgpPolicyAction, Chain, DefaultPolicy, FirewallRuleCfg,
-    InterfaceCfg, NatRuleCfg, Proto, RouterConfig, SystemCfg, Zone,
+    parse_cidr, BgpNeighborCfg, DefaultPolicy, FirewallRuleCfg, InterfaceCfg, NatRuleCfg, Proto,
+    RouterConfig,
 };
 use anyhow::{bail, Context, Result};
+pub use changes::ConfigChange;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
-    fs::OpenOptions,
-    io::Write,
     net::Ipv4Addr,
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
-
-static TEMP_PKL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct InterfaceChange {
@@ -33,6 +29,7 @@ pub struct InterfacesDiff {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct RoutingDiff {
     pub changed: bool,
+    pub bgp_enabled_changed: Option<(bool, bool)>,
     pub asn_changed: Option<(u32, u32)>,
     pub router_id_changed: Option<(String, String)>,
     pub neighbors_added: Vec<BgpNeighborCfg>,
@@ -89,6 +86,8 @@ pub struct SystemDiff {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConfigDiff {
+    #[serde(default)]
+    pub changes: Vec<ConfigChange>,
     pub has_changes: bool,
     pub interfaces: InterfacesDiff,
     pub routing: RoutingDiff,
@@ -99,55 +98,6 @@ pub struct ConfigDiff {
     pub default_forward_policy: Option<PolicyChange>,
     pub system: SystemDiff,
     pub summary: String,
-}
-
-/// RAII cleanup guard for temporary `.pkl` files written inside `allowed_dir`.
-struct TempPklGuard {
-    path: PathBuf,
-}
-
-impl TempPklGuard {
-    fn create_in(dir: &Path, pkl_source: &str) -> Result<Self> {
-        let pid = std::process::id();
-        for _ in 0..16 {
-            let seq = TEMP_PKL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let candidate = dir.join(format!(".gardenwall_tmp_{pid}_{seq}.pkl"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(mut file) => {
-                    if let Err(e) = file
-                        .write_all(pkl_source.as_bytes())
-                        .and_then(|_| file.flush())
-                    {
-                        let _ = std::fs::remove_file(&candidate);
-                        return Err(e).with_context(|| {
-                            format!("failed writing temp Pkl file {}", candidate.display())
-                        });
-                    }
-                    return Ok(Self { path: candidate });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("failed creating temp Pkl file in {}", dir.display())
-                    });
-                }
-            }
-        }
-        bail!(
-            "exhausted attempts creating unique temp Pkl file in {}",
-            dir.display()
-        )
-    }
-}
-
-impl Drop for TempPklGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
 }
 
 fn check_name(what: &str, s: &str) -> Result<()> {
@@ -220,177 +170,27 @@ fn check_password_hash(user: &str, hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn resolve_contained_path(path: &Path, allowed_dir: &Path) -> Result<PathBuf> {
-    let canonical_dir = std::fs::canonicalize(allowed_dir).with_context(|| {
-        format!(
-            "failed to canonicalize allowed config directory {}",
-            allowed_dir.display()
-        )
-    })?;
-
-    let candidate = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        let joined = canonical_dir.join(path);
-        if joined.exists() {
-            joined
-        } else {
-            path.to_path_buf()
-        }
-    };
-
-    let canonical_path = std::fs::canonicalize(&candidate)
-        .with_context(|| format!("failed to canonicalize config path {}", path.display()))?;
-
-    if !canonical_path.starts_with(&canonical_dir) {
-        bail!(
-            "config path {} resolves outside allowed directory {}",
-            canonical_path.display(),
-            canonical_dir.display()
-        );
-    }
-    if !canonical_path.is_file() {
-        bail!(
-            "config path {} is not a regular file",
-            canonical_path.display()
-        );
-    }
-    Ok(canonical_path)
-}
-
-/// Collect all `.pkl` files under `root_dir`, keyed by forward-slash relative path.
-/// Skips dotfiles/dotdirs (such as `.git` and `.gardenwall_tmp_*`) and rejects files
-/// whose canonical path escapes `root_dir`.
-pub fn collect_pkl_files(root_dir: &Path) -> Result<BTreeMap<String, String>> {
-    let canonical_root = std::fs::canonicalize(root_dir).with_context(|| {
-        format!(
-            "failed to canonicalize config directory {}",
-            root_dir.display()
-        )
-    })?;
-    let mut files = BTreeMap::new();
-    collect_pkl_files_inner(&canonical_root, &canonical_root, &mut files)?;
-    Ok(files)
-}
-
-fn collect_pkl_files_inner(
-    canonical_root: &Path,
-    dir: &Path,
-    out: &mut BTreeMap<String, String>,
-) -> Result<()> {
-    for entry in std::fs::read_dir(dir)
-        .with_context(|| format!("failed to read directory {}", dir.display()))?
-    {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
-            continue;
-        }
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            let canonical_dir = std::fs::canonicalize(&path)?;
-            if !canonical_dir.starts_with(canonical_root) {
-                bail!(
-                    "directory {} resolves outside allowed directory {}",
-                    canonical_dir.display(),
-                    canonical_root.display()
-                );
-            }
-            collect_pkl_files_inner(canonical_root, &canonical_dir, out)?;
-        } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("pkl") {
-            let canonical_file = std::fs::canonicalize(&path)?;
-            if !canonical_file.starts_with(canonical_root) {
-                bail!(
-                    "config path {} resolves outside allowed directory {}",
-                    canonical_file.display(),
-                    canonical_root.display()
-                );
-            }
-            let rel = canonical_file
-                .strip_prefix(canonical_root)
-                .context("failed computing relative pkl path")?;
-            let rel_key = rel
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            let contents = std::fs::read_to_string(&canonical_file)
-                .with_context(|| format!("failed to read Pkl file {}", canonical_file.display()))?;
-            out.insert(rel_key, contents);
-        }
-    }
-    Ok(())
-}
-
 impl RouterConfig {
-    /// Synchronously canonicalize `path` inside `allowed_dir`, evaluate with `pklr`, and validate.
-    pub fn load_from_pkl_sync(
-        path: impl AsRef<Path>,
-        allowed_dir: impl AsRef<Path>,
-    ) -> Result<(Self, String)> {
-        let canonical_path = resolve_contained_path(path.as_ref(), allowed_dir.as_ref())?;
-        let source = std::fs::read_to_string(&canonical_path)
-            .with_context(|| format!("failed to read Pkl file {}", canonical_path.display()))?;
-        let json = pklr::eval_to_json(&canonical_path)
-            .map_err(|e| anyhow::anyhow!("{e}"))
-            .with_context(|| format!("pklr failed to evaluate {}", canonical_path.display()))?;
-        let cfg: RouterConfig = serde_json::from_value(json)
-            .context("evaluated Pkl output failed RouterConfig deserialization")?;
-        cfg.validate()?;
-        Ok((cfg, source))
+    pub fn load_cbor(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::from_cbor(&file).with_context(|| format!("parsing {}", path.display()))
     }
 
-    /// Load and validate a `RouterConfig` from a `.pkl` file inside `allowed_dir`.
-    pub async fn load_from_pkl(
-        path: impl AsRef<Path>,
-        allowed_dir: impl AsRef<Path>,
-    ) -> Result<Self> {
-        let (cfg, _) = Self::load_from_pkl_with_source(path, allowed_dir).await?;
-        Ok(cfg)
+    pub fn to_cbor(&self) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(self, &mut bytes)?;
+        Ok(bytes)
     }
 
-    /// Load and validate a `RouterConfig` along with its raw Pkl source text.
-    pub async fn load_from_pkl_with_source(
-        path: impl AsRef<Path>,
-        allowed_dir: impl AsRef<Path>,
-    ) -> Result<(Self, String)> {
-        let path = path.as_ref().to_path_buf();
-        let allowed_dir = allowed_dir.as_ref().to_path_buf();
-        tokio::task::spawn_blocking(move || Self::load_from_pkl_sync(path, allowed_dir))
-            .await
-            .context("pkl evaluation task panicked")?
+    pub fn from_cbor(mut bytes: &[u8]) -> Result<Self> {
+        let config: Self = ciborium::from_reader(&mut bytes)?;
+        anyhow::ensure!(bytes.is_empty(), "trailing bytes in configuration");
+        config.validate()?;
+        Ok(config)
     }
 
-    /// Evaluate raw Pkl source text by writing a temporary `.pkl` inside `allowed_dir`
-    /// (with RAII cleanup) so relative `amends "schema.pkl"` resolves safely.
-    pub async fn load_from_pkl_text(
-        pkl_source: &str,
-        allowed_dir: impl AsRef<Path>,
-    ) -> Result<Self> {
-        let source = pkl_source.to_string();
-        let allowed_dir = allowed_dir.as_ref().to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            let canonical_dir = std::fs::canonicalize(&allowed_dir).with_context(|| {
-                format!(
-                    "failed to canonicalize allowed config directory {}",
-                    allowed_dir.display()
-                )
-            })?;
-            let guard = TempPklGuard::create_in(&canonical_dir, &source)?;
-            let json = pklr::eval_to_json(&guard.path)
-                .map_err(|e| anyhow::anyhow!("{e}"))
-                .context("pklr failed to evaluate Pkl source")?;
-            let cfg: RouterConfig = serde_json::from_value(json)
-                .context("evaluated Pkl output failed RouterConfig deserialization")?;
-            cfg.validate()?;
-            Ok(cfg)
-        })
-        .await
-        .context("pkl text evaluation task panicked")?
-    }
-
-    /// Defense-in-depth validation of every field before anything reaches the dataplane.
+    /// Validate the configuration before anything reaches the dataplane.
     pub fn validate(&self) -> Result<()> {
         if self.interfaces.is_empty() {
             bail!("interfaces must not be empty");
@@ -407,14 +207,27 @@ impl RouterConfig {
             }
         }
 
+        if let Some(network) = &self.network {
+            network.validate(self)?;
+        }
         for cidr in &self.xdp_blocklist {
             parse_cidr(cidr)?;
         }
 
-        self.routing
+        let router_id = self
+            .routing
             .router_id
             .parse::<Ipv4Addr>()
             .context("bad routing.routerId")?;
+        if self.routing.bgp_enabled
+            && (self.routing.asn == 0
+                || self.routing.asn == u32::MAX
+                || router_id.is_unspecified()
+                || router_id.is_multicast()
+                || router_id.is_broadcast())
+        {
+            bail!("enabling BGP requires a valid ASN and unicast router ID");
+        }
 
         let mut prefix_list_names = BTreeSet::new();
         for pl in &self.routing.prefix_lists {
@@ -585,258 +398,6 @@ impl RouterConfig {
 
         Ok(())
     }
-
-    /// Serialize this configuration into deterministic Pkl source amending `"schema.pkl"`.
-    pub fn to_pkl(&self) -> String {
-        fn pkl_str(s: &str) -> String {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '"' => out.push_str("\\\""),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    _ => out.push(c),
-                }
-            }
-            out.push('"');
-            out
-        }
-
-        let mut out = String::from("amends \"schema.pkl\"\n\n");
-
-        out.push_str("interfaces {\n");
-        for (name, iface) in &self.interfaces {
-            let zone = match iface.zone {
-                Zone::Wan => "wan",
-                Zone::Lan => "lan",
-                Zone::Mgmt => "mgmt",
-            };
-            let _ = writeln!(out, "  [{}] {{", pkl_str(name));
-            let _ = writeln!(out, "    device = {}", pkl_str(&iface.device));
-            if let Some(vrf) = &iface.vrf {
-                let _ = writeln!(out, "    vrf = {}", pkl_str(vrf));
-            }
-            let addrs: Vec<String> = iface.addresses.iter().map(|a| pkl_str(a)).collect();
-            let _ = writeln!(out, "    addresses = new {{ {} }}", addrs.join("; "));
-            let _ = writeln!(out, "    zone = {}", pkl_str(zone));
-            if iface.fast_path {
-                out.push_str("    fastPath = true\n");
-            }
-            out.push_str("  }\n");
-        }
-        out.push_str("}\n\n");
-
-        out.push_str("routing {\n");
-        let _ = writeln!(out, "  asn = {}", self.routing.asn);
-        let _ = writeln!(out, "  routerId = {}", pkl_str(&self.routing.router_id));
-        if !self.routing.neighbors.is_empty() {
-            out.push_str("  neighbors = new {\n");
-            for n in &self.routing.neighbors {
-                let mut fields = vec![
-                    format!("peerIp = {}", pkl_str(&n.peer_ip)),
-                    format!("remoteAsn = {}", n.remote_asn),
-                    format!("description = {}", pkl_str(&n.description)),
-                ];
-                if let Some(imp) = &n.import_policy {
-                    fields.push(format!("importPolicy = {}", pkl_str(imp)));
-                }
-                if let Some(exp) = &n.export_policy {
-                    fields.push(format!("exportPolicy = {}", pkl_str(exp)));
-                }
-                let _ = writeln!(out, "    new {{ {} }}", fields.join("; "));
-            }
-            out.push_str("  }\n");
-        }
-        if !self.routing.prefix_lists.is_empty() {
-            out.push_str("  prefixLists = new {\n");
-            for pl in &self.routing.prefix_lists {
-                out.push_str("    new {\n");
-                let _ = writeln!(out, "      name = {}", pkl_str(&pl.name));
-                out.push_str("      entries = new {\n");
-                for e in &pl.entries {
-                    let act = match e.action {
-                        BgpPolicyAction::Permit => "permit",
-                        BgpPolicyAction::Deny => "deny",
-                    };
-                    let mut fields = vec![
-                        format!("seq = {}", e.seq),
-                        format!("action = {}", pkl_str(act)),
-                        format!("prefix = {}", pkl_str(&e.prefix)),
-                    ];
-                    if let Some(ge) = e.ge {
-                        fields.push(format!("ge = {ge}"));
-                    }
-                    if let Some(le) = e.le {
-                        fields.push(format!("le = {le}"));
-                    }
-                    let _ = writeln!(out, "        new {{ {} }}", fields.join("; "));
-                }
-                out.push_str("      }\n");
-                out.push_str("    }\n");
-            }
-            out.push_str("  }\n");
-        }
-        if !self.routing.route_maps.is_empty() {
-            out.push_str("  routeMaps = new {\n");
-            for rm in &self.routing.route_maps {
-                out.push_str("    new {\n");
-                let _ = writeln!(out, "      name = {}", pkl_str(&rm.name));
-                out.push_str("      rules = new {\n");
-                for r in &rm.rules {
-                    let act = match r.action {
-                        BgpPolicyAction::Permit => "permit",
-                        BgpPolicyAction::Deny => "deny",
-                    };
-                    let mut fields = vec![
-                        format!("seq = {}", r.seq),
-                        format!("action = {}", pkl_str(act)),
-                    ];
-                    if let Some(pl) = &r.match_prefix_list {
-                        fields.push(format!("matchPrefixList = {}", pkl_str(pl)));
-                    }
-                    if let Some(lp) = r.set_local_pref {
-                        fields.push(format!("setLocalPref = {lp}"));
-                    }
-                    let _ = writeln!(out, "        new {{ {} }}", fields.join("; "));
-                }
-                out.push_str("      }\n");
-                out.push_str("    }\n");
-            }
-            out.push_str("  }\n");
-        }
-        out.push_str("}\n");
-
-        if !self.xdp_blocklist.is_empty() {
-            out.push_str("\nxdpBlocklist = new {\n");
-            for cidr in &self.xdp_blocklist {
-                let _ = writeln!(out, "  {}", pkl_str(cidr));
-            }
-            out.push_str("}\n");
-        }
-
-        if !self.firewall_rules.is_empty() {
-            out.push_str("\nfirewallRules = new {\n");
-            for r in &self.firewall_rules {
-                let chain = match r.chain {
-                    Chain::Input => "input",
-                    Chain::Forward => "forward",
-                };
-                let action = match r.action {
-                    Action::Accept => "accept",
-                    Action::Drop => "drop",
-                };
-                let proto = match r.protocol {
-                    Proto::Tcp => "tcp",
-                    Proto::Udp => "udp",
-                    Proto::Icmp => "icmp",
-                    Proto::Any => "any",
-                };
-                let mut fields = vec![
-                    format!("name = {}", pkl_str(&r.name)),
-                    format!("chain = {}", pkl_str(chain)),
-                    format!("action = {}", pkl_str(action)),
-                    format!("srcCidr = {}", pkl_str(&r.src_cidr)),
-                ];
-                if let Some(port) = r.dst_port {
-                    fields.push(format!("dstPort = {port}"));
-                }
-                fields.push(format!("protocol = {}", pkl_str(proto)));
-                let _ = writeln!(out, "  new {{ {} }}", fields.join("; "));
-            }
-            out.push_str("}\n");
-        }
-
-        if !self.snat_rules.is_empty() {
-            out.push_str("\nsnatRules = new {\n");
-            for s in &self.snat_rules {
-                let _ = writeln!(
-                    out,
-                    "  new {{ outboundInterface = {}; srcCidr = {} }}",
-                    pkl_str(&s.outbound_interface),
-                    pkl_str(&s.src_cidr)
-                );
-            }
-            out.push_str("}\n");
-        }
-
-        if self.default_input_policy != DefaultPolicy::Accept {
-            out.push_str("\ndefaultInputPolicy = \"drop\"\n");
-        }
-        if self.default_forward_policy != DefaultPolicy::Accept {
-            out.push_str("\ndefaultForwardPolicy = \"drop\"\n");
-        }
-
-        if self.system != SystemCfg::default() {
-            out.push_str("\nsystem {\n");
-            out.push_str("  ssh {\n");
-            let _ = writeln!(out, "    enabled = {}", self.system.ssh.enabled);
-            let _ = writeln!(out, "    port = {}", self.system.ssh.port);
-            if !self.system.ssh.listen_addresses.is_empty() {
-                let addrs: Vec<String> = self
-                    .system
-                    .ssh
-                    .listen_addresses
-                    .iter()
-                    .map(|a| pkl_str(a))
-                    .collect();
-                let _ = writeln!(out, "    listenAddresses = new {{ {} }}", addrs.join("; "));
-            }
-            let _ = writeln!(
-                out,
-                "    permitRootLogin = {}",
-                pkl_str(self.system.ssh.permit_root_login.as_str())
-            );
-            let _ = writeln!(
-                out,
-                "    passwordAuthentication = {}",
-                self.system.ssh.password_authentication
-            );
-            if !self.system.ssh.allow_users.is_empty() {
-                let allow: Vec<String> = self
-                    .system
-                    .ssh
-                    .allow_users
-                    .iter()
-                    .map(|u| pkl_str(u))
-                    .collect();
-                let _ = writeln!(out, "    allowUsers = new {{ {} }}", allow.join("; "));
-            }
-            out.push_str("  }\n");
-
-            if !self.system.users.is_empty() {
-                out.push_str("  users = new {\n");
-                for u in &self.system.users {
-                    out.push_str("    new {\n");
-                    let _ = writeln!(out, "      name = {}", pkl_str(&u.name));
-                    if let Some(uid) = u.uid {
-                        let _ = writeln!(out, "      uid = {uid}");
-                    }
-                    let _ = writeln!(out, "      shell = {}", pkl_str(&u.shell));
-                    if !u.groups.is_empty() {
-                        let groups: Vec<String> = u.groups.iter().map(|g| pkl_str(g)).collect();
-                        let _ = writeln!(out, "      groups = new {{ {} }}", groups.join("; "));
-                    }
-                    if !u.authorized_keys.is_empty() {
-                        let keys: Vec<String> =
-                            u.authorized_keys.iter().map(|k| pkl_str(k)).collect();
-                        let _ =
-                            writeln!(out, "      authorizedKeys = new {{ {} }}", keys.join("; "));
-                    }
-                    if let Some(hash) = &u.password_hash {
-                        let _ = writeln!(out, "      passwordHash = {}", pkl_str(hash));
-                    }
-                    out.push_str("    }\n");
-                }
-                out.push_str("  }\n");
-            }
-            out.push_str("}\n");
-        }
-
-        out
-    }
 }
 
 /// Compute a structured diff between `running` and `candidate` router configurations.
@@ -895,6 +456,11 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
     let routing_changed = running.routing != candidate.routing;
 
     let mut routing_parts = Vec::new();
+    let bgp_enabled_changed = (running.routing.bgp_enabled != candidate.routing.bgp_enabled)
+        .then_some((running.routing.bgp_enabled, candidate.routing.bgp_enabled));
+    if let Some((_, on)) = bgp_enabled_changed {
+        routing_parts.push(if on { "BGP enabled" } else { "BGP disabled" }.to_owned());
+    }
     if let Some((a, b)) = asn_changed {
         routing_parts.push(format!("asn {a}->{b}"));
     }
@@ -922,6 +488,7 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
 
     let routing = RoutingDiff {
         changed: routing_changed,
+        bgp_enabled_changed,
         asn_changed,
         router_id_changed,
         neighbors_added,
@@ -1042,11 +609,16 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
         }
     }
 
-    let system_changed = ssh_changed
+    let network_changed = running.network != candidate.network;
+    let system_changed = network_changed
+        || ssh_changed
         || !users_added.is_empty()
         || !users_removed.is_empty()
         || !users_modified.is_empty();
     let mut sys_parts = Vec::new();
+    if network_changed {
+        sys_parts.push("network services and routes".to_string());
+    }
     if ssh_changed {
         sys_parts.push("ssh".to_string());
     }
@@ -1072,21 +644,8 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
         summary: system_summary,
     };
 
-    let has_changes = !interfaces.added.is_empty()
-        || !interfaces.removed.is_empty()
-        || !interfaces.modified.is_empty()
-        || routing.changed
-        || !xdp_blocklist.added.is_empty()
-        || !xdp_blocklist.removed.is_empty()
-        || !firewall_rules.added.is_empty()
-        || !firewall_rules.removed.is_empty()
-        || !firewall_rules.modified.is_empty()
-        || !snat_rules.added.is_empty()
-        || !snat_rules.removed.is_empty()
-        || default_input_policy.is_some()
-        || default_forward_policy.is_some()
-        || system.changed;
-
+    let changes = ConfigChange::between(running, candidate);
+    let has_changes = !changes.is_empty();
     let mut summary_parts = Vec::new();
     if !interfaces.added.is_empty()
         || !interfaces.removed.is_empty()
@@ -1137,6 +696,12 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
         summary_parts.push(format!("system ({})", system.summary));
     }
 
+    if running.network != candidate.network {
+        summary_parts.push("managed network changed".into());
+    }
+    if has_changes && summary_parts.is_empty() {
+        summary_parts.push("configuration order changed".into());
+    }
     let summary = if summary_parts.is_empty() {
         "no changes".to_string()
     } else {
@@ -1144,6 +709,7 @@ pub fn compute_diff(running: &RouterConfig, candidate: &RouterConfig) -> ConfigD
     };
 
     ConfigDiff {
+        changes,
         has_changes,
         interfaces,
         routing,
@@ -1165,92 +731,9 @@ mod tests {
         BgpRouteMapRuleCfg, Chain, Zone,
     };
 
-    fn config_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("config")
-    }
-
-    #[tokio::test]
-    async fn load_router_pkl_and_source() {
-        let dir = config_dir();
-        let (cfg, src) = RouterConfig::load_from_pkl_with_source(dir.join("router.pkl"), &dir)
-            .await
-            .expect("should load router.pkl");
-        assert!(cfg.interfaces.contains_key("wan0"));
-        assert!(cfg.interfaces.contains_key("lan0"));
-        assert_eq!(cfg.routing.asn, 65001);
-        assert!(src.contains("amends \"schema.pkl\""));
-    }
-
-    #[tokio::test]
-    async fn load_from_pkl_text_amends_schema_and_cleans_up() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_path_buf();
-        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
-        let source = r#"
-amends "schema.pkl"
-
-interfaces {
-  ["wan0"] {
-    device = "eth0"
-    addresses = new { "203.0.113.2/30" }
-    zone = "wan"
-    fastPath = true
-  }
-}
-
-routing {
-  asn = 65100
-  routerId = "203.0.113.2"
-}
-"#;
-        let cfg = RouterConfig::load_from_pkl_text(source, &dir)
-            .await
-            .expect("valid inline pkl should evaluate");
-        assert_eq!(cfg.routing.asn, 65100);
-        assert!(cfg.interfaces["wan0"].fast_path);
-
-        // Ensure no temp `.gardenwall_tmp_*` files remain.
-        let leftover = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .any(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".gardenwall_tmp_")
-            });
-        assert!(!leftover, "temporary pkl file was not cleaned up");
-    }
-
-    #[tokio::test]
-    async fn rejects_path_traversal_outside_allowed_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let allowed = tmp.path().join("allowed");
-        let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&allowed).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let secret = outside.join("secret.pkl");
-        std::fs::write(&secret, "x = 1").unwrap();
-
-        let err = RouterConfig::load_from_pkl("../outside/secret.pkl", &allowed)
-            .await
-            .expect_err("path traversal should fail");
-        assert!(
-            err.to_string().contains("outside allowed directory"),
-            "unexpected error: {err:#}"
-        );
-    }
-
     #[test]
     fn validate_rejects_bad_configs() {
-        let mut base =
-            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
-                .unwrap()
-                .0;
+        let mut base = crate::types::RouterConfig::sample();
 
         // 1. Empty interfaces
         let mut empty_if = base.clone();
@@ -1342,284 +825,8 @@ routing {
     }
 
     #[test]
-    fn pklr_enforces_schema_cross_field_constraints() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
-
-        let eval = |name: &str, body: &str| -> std::result::Result<serde_json::Value, String> {
-            let p = dir.join(format!("{name}.pkl"));
-            std::fs::write(&p, body).unwrap();
-            pklr::eval_to_json(&p).map_err(|e| e.to_string())
-        };
-
-        let valid = r#"
-amends "schema.pkl"
-
-interfaces {
-  ["wan0"] {
-    device = "eth0"
-    addresses = new { "203.0.113.2/30" }
-    zone = "wan"
-  }
-  ["lan0"] {
-    device = "eth1"
-    addresses = new { "10.10.0.1/24" }
-    zone = "lan"
-    fastPath = true
-  }
-}
-
-routing {
-  asn = 65001
-  routerId = "10.10.0.1"
-  prefixLists = new {
-    new {
-      name = "PL_IN"
-      entries = new {
-        new { seq = 10; action = "permit"; prefix = "10.0.0.0/8"; ge = 8; le = 24 }
-      }
-    }
-  }
-  routeMaps = new {
-    new {
-      name = "RM_IN"
-      rules = new {
-        new { seq = 10; action = "permit"; matchPrefixList = "PL_IN"; setLocalPref = 200 }
-      }
-    }
-  }
-  neighbors = new {
-    new { peerIp = "203.0.113.1"; remoteAsn = 64512; importPolicy = "RM_IN"; exportPolicy = "RM_IN" }
-  }
-}
-
-firewallRules = new {
-  new { name = "ssh"; chain = "input"; action = "accept"; srcCidr = "10.0.0.0/8"; dstPort = 22; protocol = "tcp" }
-  new { name = "ping"; chain = "input"; action = "accept"; srcCidr = "10.0.0.0/8"; protocol = "icmp" }
-}
-
-snatRules = new {
-  new { outboundInterface = "wan0"; srcCidr = "10.10.0.0/24" }
-}
-"#;
-        let json = eval("valid", valid).expect("valid config should pass pklr constraints");
-        let parsed: RouterConfig =
-            serde_json::from_value(json).expect("hidden fields must be omitted from JSON");
-        assert_eq!(parsed.routing.prefix_lists.len(), 1);
-
-        let base_ifaces = r#"
-amends "schema.pkl"
-interfaces {
-  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" }
-}
-routing { asn = 65001; routerId = "10.10.0.1" }
-"#;
-
-        let cases: &[(&str, &str)] = &[
-            (
-                "empty_ifaces",
-                r#"
-amends "schema.pkl"
-interfaces {}
-routing { asn = 65001; routerId = "10.10.0.1" }
-"#,
-            ),
-            (
-                "unknown_snat_iface",
-                r#"
-amends "schema.pkl"
-interfaces {
-  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" }
-}
-routing { asn = 65001; routerId = "10.10.0.1" }
-snatRules = new { new { outboundInterface = "missing"; srcCidr = "10.0.0.0/8" } }
-"#,
-            ),
-            (
-                "snat_on_fastpath",
-                r#"
-amends "schema.pkl"
-interfaces {
-  ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan"; fastPath = true }
-}
-routing { asn = 65001; routerId = "10.10.0.1" }
-snatRules = new { new { outboundInterface = "wan0"; srcCidr = "10.0.0.0/8" } }
-"#,
-            ),
-            (
-                "unknown_import_policy",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  neighbors = new { new { peerIp = "203.0.113.1"; remoteAsn = 64512; importPolicy = "NO_SUCH_RM" } }
-}
-"#,
-            ),
-            (
-                "unknown_export_policy",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  neighbors = new { new { peerIp = "203.0.113.1"; remoteAsn = 64512; exportPolicy = "NO_SUCH_RM" } }
-}
-"#,
-            ),
-            (
-                "unknown_prefix_list_ref",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  routeMaps = new {
-    new { name = "RM"; rules = new { new { seq = 10; action = "permit"; matchPrefixList = "MISSING_PL" } } }
-  }
-}
-"#,
-            ),
-            (
-                "dup_prefix_list_name",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  prefixLists = new { new { name = "PL" }; new { name = "PL" } }
-}
-"#,
-            ),
-            (
-                "dup_route_map_name",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  routeMaps = new { new { name = "RM" }; new { name = "RM" } }
-}
-"#,
-            ),
-            (
-                "dup_pl_seq",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  prefixLists = new {
-    new {
-      name = "PL"
-      entries = new {
-        new { seq = 10; action = "permit"; prefix = "10.0.0.0/8" }
-        new { seq = 10; action = "deny"; prefix = "192.168.0.0/16" }
-      }
-    }
-  }
-}
-"#,
-            ),
-            (
-                "dup_rm_seq",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  routeMaps = new {
-    new {
-      name = "RM"
-      rules = new {
-        new { seq = 10; action = "permit" }
-        new { seq = 10; action = "deny" }
-      }
-    }
-  }
-}
-"#,
-            ),
-            (
-                "ge_gt_le",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  prefixLists = new {
-    new { name = "PL"; entries = new { new { seq = 10; action = "permit"; prefix = "10.0.0.0/8"; ge = 25; le = 24 } } }
-  }
-}
-"#,
-            ),
-            (
-                "ge_lt_plen",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  prefixLists = new {
-    new { name = "PL"; entries = new { new { seq = 10; action = "permit"; prefix = "10.10.0.0/16"; ge = 8 } } }
-  }
-}
-"#,
-            ),
-            (
-                "le_gt_32",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing {
-  asn = 65001; routerId = "10.10.0.1"
-  prefixLists = new {
-    new { name = "PL"; entries = new { new { seq = 10; action = "permit"; prefix = "10.10.0.0/16"; le = 33 } } }
-  }
-}
-"#,
-            ),
-            (
-                "fw_port_icmp",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing { asn = 65001; routerId = "10.10.0.1" }
-firewallRules = new {
-  new { name = "bad"; chain = "input"; action = "drop"; srcCidr = "10.0.0.0/8"; dstPort = 80; protocol = "icmp" }
-}
-"#,
-            ),
-            (
-                "fw_port_any",
-                r#"
-amends "schema.pkl"
-interfaces { ["wan0"] { device = "eth0"; addresses = new { "203.0.113.2/30" }; zone = "wan" } }
-routing { asn = 65001; routerId = "10.10.0.1" }
-firewallRules = new {
-  new { name = "bad"; chain = "input"; action = "drop"; srcCidr = "10.0.0.0/8"; dstPort = 80; protocol = "any" }
-}
-"#,
-            ),
-        ];
-
-        let _ = base_ifaces;
-        for (name, body) in cases {
-            assert!(
-                eval(name, body).is_err(),
-                "expected pklr to reject invalid config case '{name}'"
-            );
-        }
-    }
-
-    #[test]
     fn compute_diff_detects_all_sections() {
-        let running =
-            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
-                .unwrap()
-                .0;
+        let running = crate::types::RouterConfig::sample();
 
         let same_diff = compute_diff(&running, &running);
         assert!(!same_diff.has_changes);
@@ -1654,94 +861,11 @@ firewallRules = new {
         assert!(diff.default_forward_policy.is_none());
     }
 
-    #[tokio::test]
-    async fn to_pkl_round_trips_through_pklr() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_path_buf();
-        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
-
-        let mut cfg =
-            RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
-                .unwrap()
-                .0;
-
-        cfg.interfaces.insert(
-            "mgmt0".into(),
-            InterfaceCfg {
-                device: "eth2".into(),
-                vrf: Some("vrf-mgmt".into()),
-                addresses: vec!["192.168.50.1/24".into()],
-                zone: Zone::Mgmt,
-                fast_path: true,
-            },
-        );
-        cfg.routing.prefix_lists.push(BgpPrefixListCfg {
-            name: "PL_OUT".into(),
-            entries: vec![BgpPrefixEntryCfg {
-                seq: 10,
-                action: BgpPolicyAction::Permit,
-                prefix: "10.10.0.0/24".into(),
-                le: Some(24),
-                ge: Some(24),
-            }],
-        });
-        cfg.routing.route_maps.push(BgpRouteMapCfg {
-            name: "RM_OUT".into(),
-            rules: vec![BgpRouteMapRuleCfg {
-                seq: 10,
-                action: BgpPolicyAction::Permit,
-                match_prefix_list: Some("PL_OUT".into()),
-                set_local_pref: Some(150),
-            }],
-        });
-        cfg.routing.neighbors[0].export_policy = Some("RM_OUT".into());
-        cfg.default_input_policy = DefaultPolicy::Drop;
-        cfg.default_forward_policy = DefaultPolicy::Drop;
-
-        let pkl = cfg.to_pkl();
-        let parsed = RouterConfig::load_from_pkl_text(&pkl, &dir)
-            .await
-            .expect("to_pkl output should evaluate cleanly through pklr");
-        assert_eq!(parsed, cfg);
-    }
-
-    #[test]
-    fn collect_pkl_files_finds_modular_configs_and_skips_dotfiles() {
-        let collected = collect_pkl_files(&config_dir()).expect("should collect config/*.pkl");
-        for expected in [
-            "schema.pkl",
-            "router.pkl",
-            "interfaces.pkl",
-            "routing.pkl",
-            "firewall.pkl",
-        ] {
-            assert!(
-                collected.contains_key(expected),
-                "missing expected pkl file {expected}"
-            );
-        }
-
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("router.pkl"), "x = 1").unwrap();
-        std::fs::write(tmp.path().join(".gardenwall_tmp_123.pkl"), "tmp = 1").unwrap();
-        std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
-        std::fs::write(tmp.path().join(".git/ignored.pkl"), "ignored = 1").unwrap();
-        std::fs::create_dir_all(tmp.path().join("rules")).unwrap();
-        std::fs::write(tmp.path().join("rules/fw.pkl"), "fw = 1").unwrap();
-
-        let tmp_collected = collect_pkl_files(tmp.path()).unwrap();
-        assert_eq!(tmp_collected.len(), 2);
-        assert!(tmp_collected.contains_key("router.pkl"));
-        assert!(tmp_collected.contains_key("rules/fw.pkl"));
-    }
-
     #[test]
     fn validate_system_ssh_and_users() {
         use crate::types::UserCfg;
 
-        let base = RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
-            .unwrap()
-            .0;
+        let base = crate::types::RouterConfig::sample();
 
         let valid_user = UserCfg {
             name: "ops_admin".into(),
@@ -1824,16 +948,10 @@ firewallRules = new {
     }
 
     #[tokio::test]
-    async fn to_pkl_round_trips_system_config_and_compute_diff_tracks_system() {
+    async fn system_config_round_trip_and_diff() {
         use crate::types::{PermitRootLogin, UserCfg};
 
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().to_path_buf();
-        std::fs::copy(config_dir().join("schema.pkl"), dir.join("schema.pkl")).unwrap();
-
-        let base = RouterConfig::load_from_pkl_sync(config_dir().join("router.pkl"), config_dir())
-            .unwrap()
-            .0;
+        let base = crate::types::RouterConfig::sample();
 
         let mut cfg = base.clone();
         cfg.system.ssh.enabled = true;
@@ -1863,10 +981,8 @@ firewallRules = new {
             },
         ];
 
-        let pkl = cfg.to_pkl();
-        let parsed = RouterConfig::load_from_pkl_text(&pkl, &dir)
-            .await
-            .expect("to_pkl with system config should round-trip");
+        cfg.validate().unwrap();
+        let parsed: RouterConfig = RouterConfig::from_cbor(&cfg.to_cbor().unwrap()).unwrap();
         assert_eq!(parsed, cfg);
 
         let diff_add = compute_diff(&base, &cfg);

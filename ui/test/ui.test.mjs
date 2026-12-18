@@ -93,9 +93,7 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
   const state = {
     revision: 1,
     running: initialConfig,
-    runningPkl: 'amends "schema.pkl"\n// rev 1\n',
     candidate: null,
-    candidatePkl: null,
     diff: null,
     pendingConfirm: null,
     hitCount: 5,
@@ -232,29 +230,17 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       return send(200, {
         revision: state.revision,
         config: state.running,
-        pkl_source: state.runningPkl,
       });
     }
     if (req.method === 'GET' && url.pathname === '/api/v1/candidate') {
       return send(200, {
         config: state.candidate,
-        pkl_source: state.candidatePkl,
       });
     }
     if (req.method === 'POST' && url.pathname === '/api/v1/candidate') {
       if (!isAuthed()) return send(401, { error: 'Unauthorized' });
-      if (typeof body.pkl_source === 'string' && body.pkl_source.includes('INVALID')) {
-        return send(400, { error: 'pklr syntax error: unexpected token' });
-      }
-      if (body.config && typeof body.config === 'object') {
-        state.candidate = body.config;
-        state.candidatePkl = `${state.runningPkl}\n// structured update`;
-      } else {
-        state.candidate = makeSampleConfig({
-          xdpBlocklist: ['198.51.100.0/24', '192.0.2.0/24', '203.0.113.0/24'],
-        });
-        state.candidatePkl = body.pkl_source ?? state.runningPkl;
-      }
+      if (!body.config?.interfaces) return send(400, { error: 'missing interfaces' });
+      state.candidate = body.config;
       state.diff = {
         has_changes: true,
         summary: 'blocklist +1/-0',
@@ -262,14 +248,12 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       };
       return send(200, {
         config: state.candidate,
-        pkl_source: state.candidatePkl,
         diff: state.diff,
       });
     }
     if (req.method === 'DELETE' && url.pathname === '/api/v1/candidate') {
       if (!isAuthed()) return send(401, { error: 'Unauthorized' });
       state.candidate = null;
-      state.candidatePkl = null;
       state.diff = null;
       return send(200, { discarded: true });
     }
@@ -277,8 +261,6 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       return send(200, {
         has_candidate: state.candidate !== null,
         diff: state.diff,
-        running_pkl: state.runningPkl,
-        candidate_pkl: state.candidatePkl,
         running_artifacts: artifactsFor(state.running),
         candidate_artifacts: state.candidate ? artifactsFor(state.candidate) : null,
       });
@@ -288,12 +270,10 @@ function startMockServer({ requireAuth = false, expectedToken = 'secret-token' }
       if (!state.candidate) return send(400, { error: 'No candidate staged' });
       state.revision += 1;
       state.running = state.candidate;
-      state.runningPkl = state.candidatePkl ?? state.runningPkl;
       state.candidate = null;
-      state.candidatePkl = null;
       state.diff = null;
 
-      const timeout = body.confirm_timeout_secs ? Number(body.confirm_timeout_secs) : null;
+      const timeout = (body.confirm_timeout_secs ?? 120) || null;
       state.pendingConfirm = timeout
         ? {
             revision: state.revision,
@@ -594,7 +574,7 @@ test('GardenwallApiClient enforces Bearer auth and maps 400/401 errors', async (
     assert.equal(health.mode, 'mock');
 
     await assert.rejects(
-      () => api.stageCandidate({ pkl_source: 'amends "schema.pkl"' }),
+      () => api.stageCandidate({ config: makeSampleConfig() }),
       (err) => err instanceof ApiError && err.status === 401 && err.isUnauthorized,
     );
     assert.equal(unauthorizedCount, 1);
@@ -603,11 +583,11 @@ test('GardenwallApiClient enforces Bearer auth and maps 400/401 errors', async (
     assert.equal(storage.getItem('gardenwall_bearer_token'), 'tok-123');
 
     await assert.rejects(
-      () => api.stageCandidate({ pkl_source: 'INVALID' }),
-      (err) => err instanceof ApiError && err.status === 400 && err.message.includes('pklr syntax error'),
+      () => api.stageCandidate({ config: {} }),
+      (err) => err instanceof ApiError && err.status === 400 && err.message.includes('missing interfaces'),
     );
 
-    const staged = await api.stageCandidate({ pkl_source: 'amends "schema.pkl"\n// valid' });
+    const staged = await api.stageCandidate({ config: makeSampleConfig({xdpBlocklist: ['198.51.100.0/24', '192.0.2.0/24', '203.0.113.0/24']}) });
     assert.equal(staged.config.xdpBlocklist.length, 3);
     assert.deepEqual(staged.diff.xdp_blocklist.added, ['203.0.113.0/24']);
   } finally {
@@ -634,12 +614,30 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     assert.equal(st.loading, false);
     assert.equal(st.running.revision, 1);
     assert.equal(st.advancedMode, false);
-    assert.match(st.editorSource, /rev 1/);
 
     // Standard mode hides Config Studio, Packet Simulator, and raw frr.conf/nftables
     const standardOverviewHtml = renderAppHtml(st);
     assert.doesNotMatch(standardOverviewHtml, /data-nav="studio"/);
+    const traffic = renderAppHtml({
+      ...st,
+      previousTraffic: { timestamp: 1000, links: [{device: 'eth0', rxBytes: 100, txBytes: 200}] },
+      telemetry: {...st.telemetry, traffic: { timestamp: 2000, links: [
+        {device: 'eth0', rxBytes: 1000100, txBytes: 500200},
+      ] }},
+      probe: { tool: 'dns', target: 'router.home.arpa', output: '<test>', pending: false },
+    });
+    assert.match(traffic, /8.00 \/ 4.00/);
+    assert.match(traffic, /&lt;test&gt;/);
     assert.match(standardOverviewHtml, /data-action="toggle-changes-drawer"[^>]*>\s*Clean\s*</);
+    store.setActiveTab('routing');
+    const routeState = { ...store.getState(), running: structuredClone(st.running) };
+    routeState.running.config.network = { routes: [
+      { interface: 'wan0', destination: '::/0', gateway: 'fe80::1', metric: 100 },
+    ] };
+    const routeView = renderAppHtml(routeState);
+    assert.match(routeView, /::\/0 via fe80::1 on wan0/);
+    assert.match(routeView, /data-remove-route="0"/);
+    assert.doesNotMatch(routeView, /BGP Speaker Settings/);
     store.setActiveTab('blocklist');
     assert.doesNotMatch(renderAppHtml(store.getState()), /Interactive Packet Simulator/);
 
@@ -657,8 +655,7 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     store.setChangesDrawerOpen(true);
     const drawerHtml = renderAppHtml(store.getState());
     assert.match(drawerHtml, /Changes \(1\)/);
-    assert.match(drawerHtml, /Git-Style Config Diff/);
-    assert.match(drawerHtml, /\+ \/\/ structured update/);
+    assert.match(drawerHtml, /Change Summary/);
     store.setChangesDrawerOpen(false);
 
     // Toggle Expert (Advanced) Mode ON -> reveals Config Studio & Packet Simulator, hides Easy Apply banner
@@ -668,6 +665,9 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     assert.doesNotMatch(expertHtml, /class="apply-banner"/);
     assert.match(expertHtml, /data-nav="studio"/);
     assert.match(expertHtml, /Interactive Packet Simulator/);
+    store.setActiveTab("routing");
+    assert.match(renderAppHtml(store.getState()), /name="bgpEnabled"\s*\/>/);
+    store.setActiveTab("blocklist");
 
     // Toggling back to Easy Mode keeps the staged candidate and shows the Apply banner again
     store.setAdvancedMode(false);
@@ -675,12 +675,12 @@ test('AppStore lifecycle: stage, commit-confirm countdown, confirm, simulate, ro
     store.setAdvancedMode(true);
 
     // Stage invalid -> inline studioError
-    const failStage = await store.stageCandidate('INVALID');
+    const failStage = await store.stageConfig({});
     assert.equal(failStage, false);
-    assert.match(store.getState().studioError, /pklr syntax error/);
+    assert.match(store.getState().studioError, /missing interfaces/);
 
     // Stage valid candidate
-    const okStage = await store.stageCandidate('amends "schema.pkl"\n// rev 2');
+    const okStage = await store.stageConfig(nextCfg);
     assert.equal(okStage, true);
     st = store.getState();
     assert.equal(st.status.has_candidate, true);
@@ -804,6 +804,7 @@ test('System & Updates view, extension management, WS update events, and UI upda
     });
     html = renderAppHtml(store.getState());
     assert.match(html, /65%/);
+    assert.match(html, /data-action="cancel-update" data-job-id="job-2"/);
     assert.match(html, /Verifying dm-verity image/);
 
     // Live WS ui_updated displays reload banner and dismiss hides it
@@ -970,7 +971,7 @@ test('Dynamic plugin loader handles valid plugins, cache-busting, and invalid mo
   }
 });
 
-test('Easy mode Apply banner stages changes and requires confirmation within 60 seconds', async () => {
+test('Easy mode Apply banner stages changes and uses automatic policy for blocklist changes', async () => {
   const srv = await startMockServer({ requireAuth: false });
   try {
     const { GardenwallApiClient } = await import('../dist/src/api.js');
@@ -997,13 +998,13 @@ test('Easy mode Apply banner stages changes and requires confirmation within 60 
     assert.match(pendingHtml, /data-action="discard-candidate"/);
 
     // Exercise the same commit path as the Easy mode button.
-    const applied = await store.commitCandidate(60);
+    const applied = await store.commitCandidate(null);
     assert.equal(applied, true);
 
     const after = store.getState();
     assert.equal(after.status.revision, 2);
     assert.equal(after.status.has_candidate, false);
-    assert.equal(after.status.pending_confirm.remaining_secs, 60);
+    assert.equal(after.status.pending_confirm.remaining_secs, 120);
     assert.match(renderAppHtml(after), /COMMIT-CONFIRM ACTIVE/);
     assert.doesNotMatch(renderAppHtml(after), /class="apply-banner"/);
     const degraded = { ...after, status: { ...after.status, recovery_error: 'Retries <pending>' } };
@@ -1015,4 +1016,49 @@ test('Easy mode Apply banner stages changes and requires confirmation within 60 
   } finally {
     await srv.close();
   }
+});
+
+test('Automatic Apply confirms only the requested reconnect revision and preserves rollback on failure', async () => {
+  const { AppStore } = await import('../dist/src/state.js');
+  const { GardenwallApiClient } = await import('../dist/src/api.js');
+  for (const fail of [false, true]) {
+    const calls = [];
+    const api = new GardenwallApiClient({
+      storage: createMemoryStorage(),
+      fetchImpl: async (path, options) => {
+        calls.push([path, JSON.parse(options.body)]);
+        if (path === '/api/v1/commit') {
+          return Response.json({
+            revision: 8, policy: 'reconnect_and_verify',
+            pending_confirm: { revision: 8, remaining_secs: 120 },
+          });
+        }
+        if (fail) return Response.json({ error: 'old connection' }, { status: 400 });
+        return Response.json({ confirmed: true, revision: 8 });
+      },
+    });
+    const store = new AppStore(api);
+    store.refreshAll = async () => {};
+    assert.equal(await store.commitCandidate(), true);
+    assert.deepEqual(calls, [
+      ['/api/v1/commit', {}],
+      ['/api/v1/confirm', { revision: 8, reconnect: true }],
+    ]);
+    assert.equal(store.getState().toasts.some(t => t.title.includes('confirm pending')), fail);
+    store.destroy();
+  }
+});
+
+test('Structured diff displays typed network changes and the affected TCP port', async () => {
+  const { renderStructuredDiff } = await import('../dist/src/components/studio.js');
+  const { countPendingChanges } = await import('../dist/src/state.js');
+  const diff = {
+    has_changes: true,
+    changes: [{ kind: 'dns_forwarders' }, { kind: 'dhcp_reservations' }, { kind: 'tcp_input', port: 8080 }],
+  };
+  const html = renderStructuredDiff(diff);
+  assert.match(html, /DNS forwarders/);
+  assert.match(html, /DHCP reservations/);
+  assert.match(html, /TCP input on port 8080/);
+  assert.equal(countPendingChanges(diff), 3);
 });

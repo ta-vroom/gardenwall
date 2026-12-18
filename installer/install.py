@@ -188,18 +188,11 @@ def provision(var, password, wan, lan, mode):
         (mount / "lib").mkdir(exist_ok=True)
         (mount / "lib").chmod(0o755)
         state = mount / "lib/gardenwall"
-        config = state / "config"
-        config.mkdir(parents=True)
+        state.mkdir(parents=True, exist_ok=True)
         (state / "ports").write_text(f"{wan} {lan}\n")
         (state / "console-password").write_text(f"{password}\n")
         if mode in ("tpm2", "tpm2-pin", "fido2"):
             (state / "enroll").write_text(mode + "\n")
-        for source in (MEDIA / "config").glob("*.pkl"):
-            text = source.read_text()
-            if source.name == "interfaces.pkl":
-                text = re.sub(r'device = "eth([01])"',
-                              lambda m: f'device = "{(wan, lan)[int(m[1])]}"', text)
-            (config / source.name).write_text(text)
     finally:
         subprocess.run(["umount", mount], check=True)
 

@@ -22,7 +22,7 @@ impl std::fmt::Display for PreflightError {
 
 pub type Checks = BTreeMap<String, String>;
 
-async fn run(command: &mut Command) -> Result<Vec<u8>> {
+pub(crate) async fn run(command: &mut Command) -> Result<Vec<u8>> {
     let out = tokio::time::timeout(Duration::from_secs(10), command.kill_on_drop(true).output())
         .await??;
     if !out.status.success() {
@@ -34,15 +34,18 @@ async fn run(command: &mut Command) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-pub async fn preflight(cfg: &RouterConfig) -> Result<()> {
+pub async fn preflight(cfg: &RouterConfig, validate_frr: bool) -> Result<()> {
     cfg.validate()?;
+    crate::network::apply::preflight(cfg).await?;
     nftables::run_nft(cfg, true).await?;
-    let mut frr_file = tempfile::NamedTempFile::new()?;
-    frr_file.write_all(frr::render_frr_config(cfg).as_bytes())?;
-    run(Command::new("vtysh")
-        .args(["-C", "-f"])
-        .arg(frr_file.path()))
-    .await?;
+    if validate_frr {
+        let mut frr_file = tempfile::NamedTempFile::new()?;
+        frr_file.write_all(frr::render_frr_config(cfg).as_bytes())?;
+        run(Command::new("vtysh")
+            .args(["-C", "-f"])
+            .arg(frr_file.path()))
+        .await?;
+    }
     if cfg.system.ssh.enabled {
         let mut ssh = tempfile::NamedTempFile::new()?;
         ssh.write_all(system::render_sshd_config(cfg).as_bytes())?;
@@ -51,8 +54,14 @@ pub async fn preflight(cfg: &RouterConfig) -> Result<()> {
     Ok(())
 }
 
-pub async fn rules() -> Result<Vec<u8>> {
+pub async fn rules(cfg: &RouterConfig) -> Result<Vec<u8>> {
     let mut rules = Vec::new();
+    if cfg.network.is_some() {
+        rules.extend(
+            run(Command::new("nft").args(["-n", "list", "table", "inet", "gardenwall_edge"]))
+                .await?,
+        );
+    }
     for (family, table) in [("ip", "gardenwall_nat"), ("inet", "gardenwall_filter")] {
         rules.extend(run(Command::new("nft").args(["-n", "list", "table", family, table])).await?);
     }
@@ -62,15 +71,27 @@ pub async fn rules() -> Result<Vec<u8>> {
 pub async fn inspect(
     cfg: &RouterConfig,
     baseline: &[u8],
+    frr_baseline: &str,
     dir: &Path,
     paths: &system::SystemPaths,
     xdp: Result<DataplaneTelemetry>,
 ) -> Checks {
     let mut errors = Checks::new();
+    use crate::systemd::Unit;
+    for (unit, expected) in [(Unit::Frr, true), (Unit::SshSocket, cfg.system.ssh.enabled)] {
+        if !matches!(unit.active().await,Ok(active) if active==expected) {
+            errors.insert(
+                unit.name().into(),
+                "Unexpected or unreadable unit state".into(),
+            );
+        }
+    }
+    frr::inspect(cfg, dir, frr_baseline, &mut errors).await;
+    crate::network::apply::inspect(cfg, &mut errors).await;
     if let Err(e) = netlink::check_interfaces(cfg).await {
         errors.insert("interfaces".into(), e.to_string());
     }
-    if !matches!(rules().await, Ok(actual) if actual == baseline) {
+    if !matches!(rules(cfg).await, Ok(actual) if actual == baseline) {
         errors.insert(
             "nftables".into(),
             "Managed tables changed or unreadable".into(),

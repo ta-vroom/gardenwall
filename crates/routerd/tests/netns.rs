@@ -9,8 +9,7 @@ async fn real_interfaces_drift_and_reapply() {
         std::fs::read_link("/proc/self/ns/net").unwrap(),
         std::path::PathBuf::from(parent)
     );
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
-    let (cfg, _) = RouterConfig::load_from_pkl_sync(dir.join("router.pkl"), &dir).unwrap();
+    let cfg = RouterConfig::sample();
     let mut changed = cfg.clone();
     changed.interfaces.get_mut("wan0").unwrap().addresses = vec!["192.0.2.10/24".into()];
     netlink::reconcile_interfaces(&changed).await.unwrap();
