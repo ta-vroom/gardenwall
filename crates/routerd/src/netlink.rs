@@ -1,4 +1,4 @@
-use crate::types::RouterConfig;
+use crate::types::{RouterConfig, Zone};
 use anyhow::{bail, Context, Result};
 use futures::stream::TryStreamExt;
 use rtnetlink::{
@@ -276,6 +276,10 @@ async fn reconcile_with_handle(
             _ => {}
         }
 
+        // An unnumbered WAN leaves IPv4 ownership to networkd (DHCP).
+        if iface.zone == Zone::Wan && iface.addresses.is_empty() {
+            continue;
+        }
         // Reconcile IPv4 addresses: add missing, remove stale.
         let desired_addrs: BTreeSet<(Ipv4Addr, u8)> = iface
             .addresses
@@ -345,6 +349,10 @@ pub async fn check_interfaces(cfg: &RouterConfig) -> Result<()> {
                 .transpose()?;
             if !link.is_up || link.master != master {
                 bail!("{name} link state or VRF differs");
+            }
+            // An unnumbered WAN leaves IPv4 ownership to networkd (DHCP).
+            if iface.zone == Zone::Wan && iface.addresses.is_empty() {
+                continue;
             }
             let mut addresses = handle
                 .address()

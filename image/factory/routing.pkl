@@ -1,0 +1,6 @@
+import "schema.pkl"
+
+routing: schema.RoutingConfig = new {
+  asn = 65001
+  routerId = "10.10.0.1"
+}

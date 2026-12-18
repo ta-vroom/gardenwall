@@ -1640,7 +1640,7 @@ firewallRules = new {
         candidate.xdp_blocklist.push("203.0.113.128/25".into());
         candidate.default_input_policy = DefaultPolicy::Drop;
         candidate.routing.asn = 65002;
-        candidate.firewall_rules[0].dst_port = Some(2222);
+        candidate.firewall_rules[0].dst_port = Some(2223);
 
         let diff = compute_diff(&running, &candidate);
         assert!(diff.has_changes);

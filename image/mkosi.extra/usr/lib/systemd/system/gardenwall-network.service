@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare Gardenwall ports and perimeter firewall
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service
+Before=network-pre.target gardenwall-routerd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/gardenwall-network

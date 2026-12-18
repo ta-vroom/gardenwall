@@ -70,6 +70,7 @@ UI_VERSION_ESCAPED="${UI_VERSION_ESCAPED//\"/\\\"}"
 printf '{"version":"%s"}\n' "$UI_VERSION_ESCAPED" > "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
 chmod 0644 "$STAGE_DIR/usr/share/gardenwall/ui/ui-version.json"
 install -m 0644 "$ROOT_DIR"/config/*.pkl "$STAGE_DIR/usr/share/gardenwall/config/"
+install -m 0644 "$ROOT_DIR"/image/factory/*.pkl "$STAGE_DIR/usr/share/gardenwall/config/"
 
 if [ -n "$EBPF_OBJ" ] && [ -f "$EBPF_OBJ" ]; then
     install -d -m 0755 "$STAGE_DIR/usr/lib/gardenwall"

@@ -1,0 +1,14 @@
+import "schema.pkl"
+
+interfaces: Mapping<schema.IfaceIdent, schema.Interface> = new {
+  ["wan0"] {
+    device = "eth0"
+    addresses = new {}
+    zone = "wan"
+  }
+  ["lan0"] {
+    device = "eth1"
+    addresses = new { "10.10.0.1/24" }
+    zone = "lan"
+  }
+}

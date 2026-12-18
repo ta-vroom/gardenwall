@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# The RPM seeds a symlink into volatile /etc. Keep RFC 5011 updates on /var.
+state=/var/lib/unbound
+install -d -m 0755 -o unbound -g unbound "$state"
+if [[ -L "$state/root.key" || ! -e "$state/root.key" ]]; then
+    seed=$(mktemp "$state/.root.key.XXXXXXXX")
+    install -m 0644 -o unbound -g unbound /etc/unbound/dnssec-root.key "$seed"
+    mv -Tf "$seed" "$state/root.key"
+fi
+chown unbound:unbound "$state/root.key"
+restorecon -RF "$state"

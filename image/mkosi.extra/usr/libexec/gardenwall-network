@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+wan=enp0s2
+lan=enp0s3
+if [[ -f /var/lib/gardenwall/ports ]]; then
+    read -r wan lan </var/lib/gardenwall/ports
+fi
+for port in "$wan" "$lan"; do
+    [[ $port =~ ^[a-zA-Z0-9_.-]{1,15}$ && $port != lo ]]
+done
+[[ $wan != "$lan" ]]
+
+# This table stays in force while routerd replaces its own tables.
+nft -f - <<NFT
+add table inet gardenwall_edge
+flush table inet gardenwall_edge
+table inet gardenwall_edge {
+ chain input {
+  type filter hook input priority -10; policy drop;
+  iifname "lo" accept
+  iifname "$wan" udp sport 67 udp dport 68 accept
+  iifname "$lan" udp sport 68 udp dport 67 accept
+  ct state invalid drop
+  ct state established,related accept
+  iifname "$lan" ip saddr 10.10.0.0/24 ip daddr 10.10.0.1 udp dport 53 accept
+  iifname "$lan" ip saddr 10.10.0.0/24 ip daddr 10.10.0.1 tcp dport { 53, 2222 } accept
+  iifname "$lan" ip saddr 10.10.0.0/24 icmp type echo-request accept
+ }
+ chain forward {
+  type filter hook forward priority -10; policy drop;
+  ct state invalid drop
+  ct state established,related accept
+  iifname "$lan" oifname "$wan" ip saddr 10.10.0.0/24 accept
+ }
+}
+NFT
+
+mkdir -p /run/systemd/network
+cat >/run/systemd/network/10-gardenwall-wan.network <<WAN
+[Match]
+Name=$wan
+[Network]
+DHCP=ipv4
+IPv6AcceptRA=no
+WAN
+cat >/run/systemd/network/10-gardenwall-lan.network <<LAN
+[Match]
+Name=$lan
+[Network]
+Address=10.10.0.1/24
+IPv6AcceptRA=no
+LAN
+
+# /etc is a volatile overlay. Keep the package's standard path and labels.
+chown root:kea /etc/kea
+chmod 0750 /etc/kea
+sed "s/@LAN@/$lan/g" /usr/lib/gardenwall/kea-dhcp4.conf >/etc/kea/kea-dhcp4.conf
+chown root:kea /etc/kea/kea-dhcp4.conf
+chmod 0640 /etc/kea/kea-dhcp4.conf
+restorecon -RF /etc/kea
+touch /run/gardenwall-network-ready

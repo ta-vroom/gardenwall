@@ -85,7 +85,7 @@ The System tab shows the latest apply stages, failed stages and last successful 
 
 Run `just verify` for formatting, lint, Rust and UI tests, eBPF host checks and integration checks. The latter require Linux user and network namespaces, Python 3, curl, iproute2, nftables and ping. The network test exits if isolation fails. The boot test stubs host commands and never schedules a real reboot.
 
-Run `just vm-test` for a separate mkosi test image under `target/gardenwall-test`. It requires the image build dependencies below, QEMU, OVMF, zstd, systemd-repart, xfsprogs and the kernel eBPF object or its build tools. It uses a root-only Unix socket, exercises timed rollback and a service restart, then powers off. Keep this test image out of deployment. Use `just vm` for the interactive VM. It keeps a separate 512 MiB XFS state disk for each version. Setting `VM_RESET=1` replaces the writable OS disk, the state disk and UEFI variables.
+Run `just vm-test` for a separate mkosi test image under `target/gardenwall-test`. It requires the image build dependencies below, QEMU, OVMF, zstd, systemd-repart, xfsprogs and the kernel eBPF object or its build tools. It exercises timed rollback and restart over a root-only Unix socket, then boots a second copy with a separate disk and a single NIC connected to the router LAN. The client checks its Kea lease, default route, advertised resolver, UDP and TCP DNS, ping, SSH, a blocked listener and an HTTP request through the WAN to a temporary host server. Reserve localhost ports 12345 (overridable with `LAN_PORT`) and 18087. Guest logs are in `target/gardenwall-test/{log,client.log}`. Keep this test image out of deployment. Use `just vm` for the interactive VM. It keeps a separate 512 MiB XFS state disk for each version. Setting `VM_RESET=1` replaces the writable OS disk, the state disk and UEFI variables.
 
 Individual checks can also run independently.
 
@@ -113,6 +113,14 @@ Gardenwall ships a `mkosi` build system under `image/` (use `mkosi -C image`), m
 - **Stateless `/etc`, persistent `/var`:** Custom `initrd` (`image/mkosi.images/initrd/`) mounts `/sysroot/var` (`PARTLABEL=var`) and overlays a volatile `tmpfs` over `/sysroot/etc`, binding persistent `/var/lib/iota/machine-id` and `/var/lib/credstore.encrypted`.
 - **Router runtime wiring:** `gardenwall-routerd.service` runs `/usr/libexec/gardenwall-routerd-launch`, seeding `/var/lib/gardenwall/config` from `/usr/share/gardenwall/config/*.pkl` on first boot, maintaining git history in `/var/lib/gardenwall/history`, managing `nftables` directly (`firewalld` is removed), and reloading `frr.service` (`bgpd` + `staticd` enabled in `/etc/frr/daemons`). Optional overrides can be placed in `/var/lib/gardenwall/routerd.env` (`GARDENWALL_AUTH_TOKEN`, `ROUTERD_BIND`, `ROUTERD_UNIX_SOCKET`, `ROUTERD_MOCK`, `ROUTERD_EXTRA_ARGS`).
 - **Health gate & SSH:** `gardenwall-boot-health.service` checks SSH, `nft list ruleset`, default route, and outbound connectivity before `boot-complete.target` blesses an unblessed A/B slot. SSH listens on port `2222` with persistent host keys in `/var/lib/ssh`.
+
+### Factory IPv4 network
+
+The image overlays the sample Pkl configuration with [image/factory](image/factory). On a fresh installation networkd obtains a WAN lease and upstream DNS by DHCP. An empty WAN address list tells routerd to leave addresses to networkd. The installer saves the chosen WAN and LAN names in `/var/lib/gardenwall/ports`. The QEMU launcher uses `enp0s2` and `enp0s3` respectively.
+
+Kea serves 12-hour leases from `10.10.0.100` through `10.10.0.199` on the LAN. The gateway and recursive DNS resolver (Unbound) are both `10.10.0.1`. Unbound serves `router.home.arpa` and its reverse record on the LAN. The appliance uses systemd-resolved with WAN DNS for its own lookups. Attach a client VM using `-netdev socket,id=lan,connect=127.0.0.1:12345 -device virtio-net-pci,netdev=lan,mac=52:54:00:47:57:03`. Use key-based SSH on LAN port 2222. The launcher no longer forwards SSH or the UI through the WAN.
+
+The image loads the `inet gardenwall_edge` nftables table before networkd. It permits DHCP, LAN DNS, ping and SSH, LAN-to-WAN IPv4 traffic and return traffic. Routerd manages masquerading and can further restrict traffic. The perimeter rules, networkd configuration, DNS listener and Kea pool are image defaults independent of routerd commits. Change them together when customizing ports or subnets. Existing checkpoints retain their previous addressing.
 
 ### Building an Image
 

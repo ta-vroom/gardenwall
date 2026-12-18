@@ -9,8 +9,7 @@ shift || true
 
 VM_MEM="${VM_MEM:-2048}"
 VM_CPUS="${VM_CPUS:-2}"
-SSH_PORT="${SSH_PORT:-2222}"
-UI_PORT="${UI_PORT:-8080}"
+
 LAN_PORT="${LAN_PORT:-12345}"
 VM_RESET="${VM_RESET:-0}"
 VM_REBUILD="${VM_REBUILD:-0}"
@@ -48,8 +47,19 @@ else
     exit 1
 fi
 
-VM_DISK="$OUT_DIR/vm-disk-${VERSION}.raw"
-VM_VARS="$OUT_DIR/vm-ovmf-vars-${VERSION}.fd"
+instance=$VERSION
+if [[ ${VM_CLIENT:-0} == 1 ]]; then
+    instance=client-$VERSION
+    network=(-smbios type=1,product=GardenwallClient
+             -netdev "socket,id=lan,connect=127.0.0.1:$LAN_PORT"
+             -device virtio-net-pci,netdev=lan,mac=52:54:00:47:57:03)
+else
+    network=(-netdev user,id=wan -device virtio-net-pci,netdev=wan,addr=2
+             -netdev "socket,id=lan,listen=127.0.0.1:$LAN_PORT"
+             -device virtio-net-pci,netdev=lan,addr=3)
+fi
+VM_DISK="$OUT_DIR/vm-disk-${instance}.raw"
+VM_VARS="$OUT_DIR/vm-ovmf-vars-${instance}.fd"
 
 if [ "$VM_RESET" = "1" ] || [ ! -f "$VM_DISK" ] || [ "$SRC_IMG" -nt "$VM_DISK" ]; then
     echo "==> Preparing writable VM disk: $VM_DISK"
@@ -66,7 +76,7 @@ fi
 
 # The default image contains only ESP and verified root partitions. Both
 # the initrd and the running system mount XFS by the GPT label "var".
-VM_STATE="$OUT_DIR/vm-state-${VERSION}.raw"
+VM_STATE="$OUT_DIR/vm-state-${instance}.raw"
 if [ "$VM_RESET" = "1" ] || [ ! -f "$VM_STATE" ]; then
     work=$(mktemp -d "$OUT_DIR/.vm-state-XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
@@ -123,8 +133,7 @@ cat <<EOF
     Disk      : ${VM_DISK}
     State     : ${VM_STATE}
     Login     : root / root
-    SSH       : ssh -p ${SSH_PORT} root@127.0.0.1
-    Web UI    : http://127.0.0.1:${UI_PORT} (or SSH tunnel -L ${UI_PORT}:127.0.0.1:8080 if routerd binds 127.0.0.1)
+    LAN SSH   : ssh -p 2222 root@10.10.0.1
     LAN socket: 127.0.0.1:${LAN_PORT} (connect a client VM with: -netdev socket,id=lan,connect=127.0.0.1:${LAN_PORT})
     Quit QEMU : Ctrl-A then X
 EOF
@@ -138,9 +147,6 @@ exec qemu-system-x86_64 \
     -drive "if=pflash,format=raw,file=$VM_VARS" \
     -drive "file=$VM_DISK,format=raw,if=virtio" \
     -drive "file=$VM_STATE,format=raw,if=virtio" \
-    -netdev "user,id=wan,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:2222,hostfwd=tcp:127.0.0.1:${UI_PORT}-:8080" \
-    -device virtio-net-pci,netdev=wan \
-    -netdev "socket,id=lan,listen=127.0.0.1:${LAN_PORT}" \
-    -device virtio-net-pci,netdev=lan \
+    "${network[@]}" \
     -nographic \
     "$@"

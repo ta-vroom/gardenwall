@@ -190,6 +190,7 @@ def provision(var, password, wan, lan, mode):
         state = mount / "lib/gardenwall"
         config = state / "config"
         config.mkdir(parents=True)
+        (state / "ports").write_text(f"{wan} {lan}\n")
         (state / "console-password").write_text(f"{password}\n")
         if mode in ("tpm2", "tpm2-pin", "fido2"):
             (state / "enroll").write_text(mode + "\n")

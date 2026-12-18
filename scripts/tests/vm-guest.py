@@ -4,17 +4,48 @@ from pathlib import Path
 import subprocess
 import time
 import sys
+import socket
 
-if sys.argv[1:] == ["prepare"]:
-    # Use the guest's predictable NIC names, regardless of QEMU PCI ordering.
-    conf = Path("/var/lib/gardenwall/config")
-    if not (conf / "router.pkl").exists():
-        import shutil
-        shutil.copytree("/usr/share/gardenwall/config", conf, dirs_exist_ok=True)
-        interfaces = conf / "interfaces.pkl"
-        devices = sorted(p.name for p in Path("/sys/class/net").iterdir() if (p / "device").exists())
-        assert len(devices) == 2
-        interfaces.write_text(interfaces.read_text().replace("eth0", devices[0]).replace("eth1", devices[1]))
+WAN = "http://10.0.2.2:18087"
+
+
+def client():
+    for _ in range(120):
+        route = subprocess.getoutput("ip -4 route show default")
+        if "via 10.10.0.1 " in route:
+            break
+        time.sleep(1)
+    else:
+        raise TimeoutError("No DHCP default route")
+    device = route.split(" dev ")[1].split()[0]
+    info = subprocess.check_output(["ip", "-j", "-4", "addr", "show", device])
+    address = json.loads(info)[0]["addr_info"][0]
+    print(f"LAN lease {address['local']}, route {route}", flush=True)
+    assert address["prefixlen"] == 24
+    assert address["local"].startswith("10.10.0.") and 100 <= int(address["local"].split(".")[-1]) <= 199
+    assert "10.10.0.1" in subprocess.check_output(["resolvectl", "dns", device], text=True).split()
+    for transport in ("+tcp", "+notcp"):
+        result = subprocess.check_output(["dig", "@10.10.0.1", "+short", transport, "router.home.arpa.", "A"])
+        assert result.strip() == b"10.10.0.1", result
+    ptr = subprocess.check_output(["dig", "@10.10.0.1", "+short", "-x", "10.10.0.1"])
+    assert ptr.strip() == b"router.home.arpa.", ptr
+    subprocess.run(["ping", "-c1", "-W3", "10.10.0.1"], check=True)
+    with socket.create_connection(("10.10.0.1", 2222), timeout=10) as ssh:
+        assert ssh.recv(128).startswith(b"SSH-")
+    # The router listens on this port. A refusal would indicate a missing listener.
+    try:
+        socket.create_connection(("10.10.0.1", 18088), timeout=3)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("firewall allowed a forbidden port")
+    body = subprocess.check_output(["curl", "-fsS", "--max-time", "10", WAN + "/client"])
+    assert body == b"routed"
+    print("GARDENWALL_CLIENT_PASS", flush=True)
+
+
+if Path("/sys/class/dmi/id/product_name").read_text().strip() == "GardenwallClient":
+    client()
     sys.exit(0)
 
 SOCKET = Path("/run/gardenwall/test.sock")
@@ -48,6 +79,11 @@ def stage(asn):
 
 
 initial = wait_for(lambda status: status["stages"].get("nftables") == "ok")
+if subprocess.call(["systemctl", "is-active", "kea-dhcp4.service"]):
+    subprocess.run(["ls", "-ldZ", "/etc/kea", "/etc/kea/kea-dhcp4.conf", "/var/lib/kea"])
+    raise RuntimeError("Kea did not start")
+subprocess.run(["systemctl", "is-active", "unbound.service"], check=True)
+assert Path("/var/lib/unbound/root.key").is_file() and not Path("/var/lib/unbound/root.key").is_symlink()
 base = initial["running"]["routing"]["asn"]
 stage(base + 1)
 api("commit", {"confirm_timeout_secs": 3})
@@ -63,3 +99,9 @@ subprocess.run(["nft", "list", "table", "inet", "gardenwall_filter"], check=True
 subprocess.run(["ip", "route", "get", "10.10.0.2"], check=True)
 subprocess.run(["systemctl", "is-active", "--quiet", "sshd.socket"], check=True)
 assert subprocess.check_output(["systemctl", "show", "gardenwall-routerd", "-p", "NRestarts", "--value"]).strip() == b"0"
+
+with socket.socket() as listener:
+    listener.bind(("10.10.0.1", 18088))
+    listener.listen()
+    print("GARDENWALL_ROUTER_READY", flush=True)
+    subprocess.run(["curl", "-fsS", "--max-time", "260", WAN + "/wait"], check=True)

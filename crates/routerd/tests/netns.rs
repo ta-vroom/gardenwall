@@ -17,6 +17,13 @@ async fn real_interfaces_drift_and_reapply() {
     netlink::check_interfaces(&changed).await.unwrap();
     assert!(netlink::check_interfaces(&cfg).await.is_err());
 
+    // Simulate networkd owning the current lease across a routerd apply.
+    let mut dhcp = cfg.clone();
+    dhcp.interfaces.get_mut("wan0").unwrap().addresses.clear();
+    netlink::reconcile_interfaces(&dhcp).await.unwrap();
+    netlink::check_interfaces(&dhcp).await.unwrap();
+    netlink::check_interfaces(&changed).await.unwrap();
+
     netlink::reconcile_interfaces(&cfg).await.unwrap();
     netlink::check_interfaces(&cfg).await.unwrap();
     assert!(netlink::check_interfaces(&changed).await.is_err());

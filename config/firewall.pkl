@@ -7,7 +7,7 @@ xdpBlocklist: Listing<schema.CidrV4> = new {
 
 firewallRules: Listing<schema.FirewallRule> = new {
   // Traffic TO the router itself is the `input` chain, not `forward`.
-  new { name = "allow-mgmt-ssh"; chain = "input"; action = "accept"; srcCidr = "10.10.0.0/24"; dstPort = 22; protocol = "tcp" }
+  new { name = "allow-mgmt-ssh"; chain = "input"; action = "accept"; srcCidr = "10.10.0.0/24"; dstPort = 2222; protocol = "tcp" }
 }
 
 snatRules: Listing<schema.NatRule> = new {

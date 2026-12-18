@@ -10,6 +10,7 @@ mkdir -p "$CONFIG_DIR" "$HISTORY_DIR"
 
 if [ ! -f "$CONFIG_DIR/router.pkl" ] && [ -d "$FACTORY_CONFIG_DIR" ]; then
     cp -a "$FACTORY_CONFIG_DIR"/*.pkl "$CONFIG_DIR"/
+    sed -i 's/"eth0"/"enp0s2"/g; s/"eth1"/"enp0s3"/g' "$CONFIG_DIR/interfaces.pkl"
     chmod 0644 "$CONFIG_DIR"/*.pkl
 fi
 

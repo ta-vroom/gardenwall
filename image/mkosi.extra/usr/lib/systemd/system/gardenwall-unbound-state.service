@@ -1,0 +1,8 @@
+[Unit]
+Description=Prepare persistent Unbound DNSSEC trust anchor
+After=systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/gardenwall-unbound-state
